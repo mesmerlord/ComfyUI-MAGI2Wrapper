@@ -23,12 +23,25 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+MULTIGPU_TEMPLATES = (
+    ("MAGI-2_NVFP4_480p_T2V_MultiGPU", "t2v", "NVFP4", 848, 480),
+    ("MAGI-2_INT8-ConvRot_720p_T2V_MultiGPU", "t2v", "INT8-ConvRot", 1280, 720),
+)
+_WIDGET_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN"}
+
+
 def templates():
     for mode in ("t2v", "i2v"):
         yield mode, mode, "INT4-ConvRot", 640, 352
         for quant in QUANTS.values():
             for width, height in ((848, 480), (1280, 720)):
                 yield f"MAGI-2_{quant}_{height}p_{mode.upper()}", mode, quant, width, height
+    yield from MULTIGPU_TEMPLATES
+
+
+def _is_widget_spec(spec):
+    kind = spec[0]
+    return isinstance(kind, list) or kind in _WIDGET_TYPES
 
 
 def widget_order(node):
@@ -39,7 +52,8 @@ def widget_order(node):
     with patch.object(nodes, "_choices", return_value=(["auto"],)):
         fields = nodes.NODE_CLASS_MAPPINGS[kind].INPUT_TYPES()
     ports = {p["name"] for p in node["inputs"]}
-    order = [k for k in (*fields["required"], *fields.get("optional", {})) if k not in ports]
+    all_fields = {**fields["required"], **fields.get("optional", {})}
+    order = [k for k, spec in all_fields.items() if k not in ports and _is_widget_spec(spec)]
     # Historical exports predate the optional keep_cache widget.
     if kind == "MAGI2ModelLoader" and "keep_cache" not in node["widgets_values_named"]:
         order.remove("keep_cache")
@@ -117,7 +131,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(api["7"]["inputs"]["format"], "mp4")
         self.assertEqual(api["7"]["inputs"]["format.codec"], "auto")
         self.assertIn(mode, ("t2v", "i2v"))
-        self.assertEqual(set(api), {str(i) for i in range(1, 10 if mode == "i2v" else 8)})
+        expected_ids = {str(i) for i in range(1, 10 if mode == "i2v" else 8)}
+        if "11" in api:
+            expected_ids.add("11")
+            self.assertEqual(api["11"]["class_type"], "MAGI2MultiGPU")
+            self.assertEqual(api["2"]["inputs"].get("parallel"), ["11", 0])
+            mgpu = api["11"]["inputs"]
+            self.assertIs(nodes.MAGI2MultiGPU.VALIDATE_INPUTS(**mgpu), True)
+        self.assertEqual(set(api), expected_ids)
         self.assertEqual("first_frame" in sampler, mode == "i2v")
         if mode == "i2v":
             self.assertEqual(sampler["first_frame"], ["9", 0])

@@ -139,6 +139,18 @@ def _prepare(gib):
     return device, mm.throw_exception_if_processing_interrupted
 
 
+def _prepare_multi_gpu():
+    import gc
+    from comfy import model_management as mm
+
+    mm.throw_exception_if_processing_interrupted()
+    # Unload Qwen / VAE / other ComfyUI models so GPU 0 matches peer GPUs cleanly.
+    mm.unload_all_models()
+    mm.soft_empty_cache()
+    gc.collect()
+    return mm.throw_exception_if_processing_interrupted
+
+
 def _dimensions():
     return {
         "width": ("INT", {"default": 640, "min": 64, "max": 2048, "step": 16}),
@@ -178,6 +190,59 @@ class MAGI2BlockSwap:
                                  ram_cache_gb, vram_cache_gb),)
 
 
+class MAGI2MultiGPU:
+    CATEGORY = "MAGI-2/loading"
+    RETURN_TYPES = ("MAGI2_PARALLEL",)
+    RETURN_NAMES = ("parallel",)
+    FUNCTION = "settings"
+    DESCRIPTION = "Split MAGI-2 across 2, 4, or 8 GPUs automatically inside ComfyUI without torchrun or CLI flags."
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "gpus": (["auto", "2", "4", "8", "1"], {
+                    "default": "auto",
+                    "tooltip": "Number of GPUs to use (1, 2, 4, or 8). 'auto' chooses the largest valid power-of-two GPU count installed (for example, 3 GPUs -> 2, 6 GPUs -> 4).",
+                }),
+                "speed_mode": (["fast", "lossless"], {
+                    "default": "fast",
+                    "tooltip": "'fast' automatically uses INT8/FP8 Tensor Cores and compressed PCIe transfers where supported for 2-3x faster renders. 'lossless' keeps pure BF16 attention, GEMMs, and transfers.",
+                }),
+            },
+            "optional": {
+                "gpu_ids": ("STRING", {
+                    "default": "",
+                    "tooltip": "Optional comma-separated GPU indices (for example '0,1,2,3'). Leave empty to select GPUs automatically.",
+                }),
+            },
+        }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, gpus=None, speed_mode=None, gpu_ids=""):
+        if gpus is not None and str(gpus) not in ("auto", "1", "2", "4", "8"):
+            return "Choose 'auto', '1', '2', '4', or '8' GPUs."
+        if speed_mode is not None and speed_mode not in ("fast", "lossless"):
+            return "Choose 'fast' or 'lossless' speed mode."
+        if gpu_ids and gpu_ids.strip():
+            for token in gpu_ids.split(","):
+                part = token.strip()
+                if not part:
+                    continue
+                try:
+                    idx = int(part)
+                except ValueError:
+                    return f"Invalid gpu_ids {gpu_ids!r}: expected comma-separated integers like '0,1,2,3'"
+                if idx < 0:
+                    return f"Invalid negative GPU index {idx} in gpu_ids {gpu_ids!r}"
+        return True
+
+    def settings(self, gpus, speed_mode, gpu_ids=""):
+        from .backend.parallel_plan import ParallelConfig
+
+        return (ParallelConfig(gpus=str(gpus), speed_mode=speed_mode, gpu_ids=gpu_ids),)
+
+
 class MAGI2ModelLoader:
     CATEGORY = "MAGI-2/loading"
     RETURN_TYPES = ("MAGI2_MODEL",)
@@ -190,14 +255,15 @@ class MAGI2ModelLoader:
         return {"required": {"model": _choices("model")}, "optional": {
             "swap": ("MAGI2_SWAP",),
             "keep_cache": ("BOOLEAN", {"default": False,
-                "tooltip": "Retain the selected RAM and VRAM caches between clips. Only for dedicated machines with spare memory. Clear ComfyUI’s node cache to release them."}),
+                "tooltip": "Retain the selected RAM and VRAM caches (or warm multi-GPU workers) between clips. Only for dedicated machines with spare memory. Clear ComfyUI’s node cache to release them."}),
+            "parallel": ("MAGI2_PARALLEL",),
         }}
 
     @classmethod
     def VALIDATE_INPUTS(cls, model=None):
         return _check_paths(model=model)
 
-    def load(self, model, swap=None, keep_cache=False):
+    def load(self, model, swap=None, keep_cache=False, parallel=None):
         from .backend.weights import inspect_checkpoint
         from .backend.memory import requested_limits
 
@@ -205,11 +271,18 @@ class MAGI2ModelLoader:
         if not (root / "audio_latent_stats.safetensors").is_file():
             raise FileNotFoundError(f"Missing audio_latent_stats.safetensors in {root}")
         swap = swap or requested_limits()
-        loaded = (root, swap, inspect_checkpoint(root))
+        files = inspect_checkpoint(root)
+        if parallel is None:
+            loaded = (root, swap, files)
+            if keep_cache and (swap.ram_cache_gb or swap.vram_cache_gb):
+                from .backend.session import WeightSession
+                loaded += (WeightSession(),)
+            return (loaded,)
+        session = None
         if keep_cache and (swap.ram_cache_gb or swap.vram_cache_gb):
-            from .backend.session import WeightSession
-            loaded += (WeightSession(),)
-        return (loaded,)
+            from .backend.parallel_runner import ParallelSession
+            session = ParallelSession()
+        return ((root, swap, files, session, parallel),)
 
 
 class MAGI2TextEncode:
@@ -300,17 +373,28 @@ class MAGI2Sampler:
 
         root, swap, files = model[:3]
         session = model[3] if len(model) > 3 else None
+        parallel = model[4] if len(model) > 4 else None
         if fps not in (12.5, 25.0):
             raise ValueError("Choose 12.5 or 25 fps.")
         if first_frame is not None and tuple(first_frame.shape[-2:]) != (height // 16, width // 16):
             h, w = first_frame.shape[-2:]
             raise ValueError(f"First frame is {16*w} × {16*h}, sampler is {width} × {height}. "
                              "Use matching dimensions in Encode First Frame and Sampler.")
+        bar = ProgressBar(40 * steps)
+        if parallel is not None:
+            from .backend.parallel_runner import run_parallel_sample
+
+            interrupt = _prepare_multi_gpu()
+            video, audio = run_parallel_sample(
+                root, swap, parallel, text, width, height, seconds, fps, steps, seed,
+                first_frame=first_frame, files=files, session=session,
+                progress=bar.update_absolute, interrupt=interrupt,
+            )
+            return ((video, audio, float(fps), root / "audio_latent_stats.safetensors"),)
         t, a = lengths(seconds, fps)
         tokens = t * (height // 16) * (width // 16) + a + len(text)
         device, interrupt = _prepare(activation_reserve(tokens))
         swap = plan_clip(swap, tokens, device, session)
-        bar = ProgressBar(40 * steps)
         video, audio = sample(
             root, swap, text, width, height, seconds, fps, steps, seed, device,
             first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt, files=files, session=session,
@@ -364,6 +448,7 @@ class MAGI2Decode:
 
 _REGISTRY = [
     (MAGI2BlockSwap, "MAGI-2 Block Swap"),
+    (MAGI2MultiGPU, "MAGI-2 Multi-GPU"),
     (MAGI2ModelLoader, "MAGI-2 Load Model"),
     (MAGI2TextEncode, "MAGI-2 Text Encode"),
     (MAGI2EncodeFrame, "MAGI-2 Encode First Frame"),

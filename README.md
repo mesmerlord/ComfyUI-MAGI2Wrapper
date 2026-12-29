@@ -19,6 +19,8 @@ Pick your checkpoint and resolution in **Workflow → Browse Workflow Templates*
 
 **T2V** starts from text. **I2V** also needs the Wan 2.2 VAE and a first frame. Copy [aviator.png](examples/media/aviator.png) into `ComfyUI/input/` or upload your own image in Load Image.
 
+**Multi-GPU starters (2× / 4× / 8× GPUs):** [NVFP4 480p T2V Multi-GPU](examples/MAGI-2_NVFP4_480p_T2V_MultiGPU.json) · [INT8 ConvRot 720p T2V Multi-GPU](examples/MAGI-2_INT8-ConvRot_720p_T2V_MultiGPU.json) — see [Multi-GPU setup](#multi-gpu-2x-4x-8x) below.
+
 All templates use automatic memory settings and 16 steps. A 5-second request at 12.5 fps produces 65 frames (5.2 seconds). For the HTTP API, use the matching `*_api.json` in [examples/api](examples/api/) as the `prompt` object.
 
 [Writing an action prompt](examples/PROMPTS.md) · [Real desktop GPU timings](BENCHMARKS.md)
@@ -193,6 +195,35 @@ See the [RTX 4070 Ti SUPER measurements](BENCHMARKS.md#consumer-gpu-tests) for t
 **Disk speed matters.** Different tokens use different experts. A full denoising step can read nearly all 245 GB of the INT4 checkpoint. Sixteen cold passes can transfer about 3.9 TB. An NVMe drive and spare system RAM for the filesystem cache help. The wrapper keeps weights packed during transfer and performs matrix multiplication in BF16. The format names describe checkpoint storage. In particular, W4A8 does not force 8-bit activations here. No native FP4 hardware is needed to read the NVFP4 files.
 
 On Linux, look for `ComfyUI read` after each step in the console. The first number counts data read from storage by the whole ComfyUI process, excluding RAM cache hits. The GB/s figure averages those reads over the step including GPU compute. Compare later steps after the cache fills. Other work in the same process can affect the count.
+
+## Multi-GPU (2× / 4× / 8×)
+
+You can split MAGI-2 across **2, 4, or 8 NVIDIA GPUs** directly inside standard ComfyUI (`python main.py`) — **no `torchrun`, no shell scripts, and no manual `NCCL_*` environment variables required**.
+
+### Quick start in ComfyUI
+
+1. Open one of the Multi-GPU starter templates ([NVFP4 480p T2V Multi-GPU](examples/MAGI-2_NVFP4_480p_T2V_MultiGPU.json) or [INT8 ConvRot 720p T2V Multi-GPU](examples/MAGI-2_INT8-ConvRot_720p_T2V_MultiGPU.json)), **or** add a **`MAGI-2 Multi-GPU`** node (`MAGI-2/loading`) to any existing MAGI-2 workflow and connect its `parallel` output to the optional `parallel` input on **`MAGI-2 Load Model`**.
+2. Leave **`gpus`** on **`auto`** (or pick `2`, `4`, `8`, or `1`) and **`speed_mode`** on **`fast`** (or switch to **`lossless`** for pure BF16 attention, GEMMs, and transfers).
+3. Queue the workflow as normal. Before starting multi-GPU sampling, the wrapper unloads Qwen / other ComfyUI models from GPU 0, distributes each GPU's `1/W` share of the routed MoE experts, relays per-layer progress to ComfyUI's progress bar, and cleans up workers cleanly if you cancel.
+
+Enable **`keep_cache`** on **`MAGI-2 Load Model`** on dedicated multi-GPU boxes if you want to keep the sharded VRAM + RAM weight caches warm across multiple clips (clear ComfyUI's node cache or restart ComfyUI to release them).
+
+### Which checkpoint to choose (RTX 40-series vs RTX 50-series)
+
+| GPU family | Recommended checkpoint | Why |
+| --- | --- | --- |
+| **RTX 50-series** (`sm_120`, e.g. RTX 5090 / 5080 / RTX PRO 6000 Blackwell) | **`NVFP4`** (`253.6 GiB`) | Half the memory and PCIe footprint of INT8-ConvRot. Defaults to our verified fused `NVFP4 → INT8 W8A8` Tensor Core path + FP8 SageAttention (when `sageattention` is installed). |
+| **RTX 40-series** (`sm_89`, e.g. RTX 4090) with **≥ 480 GiB** combined VRAM + RAM | **`INT8-ConvRot`** (`452.5 GiB`) | Highest quality and zero-unpack native INT8 W8A8 Tensor Core compute + FP8 SageAttention. |
+| **RTX 40-series** (`sm_89`) with **256–400 GiB** combined VRAM + RAM | **`NVFP4`** (`253.6 GiB`) | Fits completely in memory with zero SSD reads after step 1 using fused `NVFP4 → INT8 W8A8`. |
+| **RTX 30-series / Ampere** (`sm_80` / `sm_86`, e.g. RTX 3090) | **`NVFP4`** or **`INT4-ConvRot`** | Automatically avoids FP8 attention (`sm_89+` only) and uses FP16 SageAttention / FlashAttention-2 + INT8 W8A8. |
+
+### Memory guidelines & automatic safety fallbacks
+
+- **Zero SSD reads after step 1:** Aim for **≥ 280 GiB** combined `VRAM + system RAM` for **NVFP4**, or **≥ 480 GiB** combined `VRAM + system RAM` for **INT8-ConvRot**.
+- **Less RAM than the checkpoint? It still runs:** The planner automatically caches as many sharded experts as safely fit in VRAM + pinned RAM + pageable RAM, logs a clear warning with exact sizes, and falls back to **sharded SSD streaming** for the remainder (slower after step 1, still reading only `1/W` of experts per GPU).
+- **Odd or mismatched GPUs:** MAGI-2 splits its 8 attention KV heads evenly, so valid GPU counts are `1`, `2`, `4`, or `8`. On 3 or 6 GPUs, `auto` steps down to `2` or `4` automatically with a warning. Mixed GPUs automatically cap VRAM caches to the smallest GPU and choose kernels for the lowest compute capability (skipping pre-Ampere GPUs).
+- **Automatic NCCL & architecture guards:** Sets safe NCCL defaults automatically (including `NCCL_P2P_DISABLE=1` host-SHM protection on **8× GeForce** dual-socket systems while keeping native P2P on `2×`/`4×` and workstation/datacenter GPUs), avoids the `sm_103` (B300) INT8 slowdown automatically, and falls back cleanly to 1-GPU streaming on **Windows** or builds without NCCL.
+- **Optional `sageattention` speedup:** Installing `sageattention>=2.1` in ComfyUI's Python environment unlocks FP8/FP16 CUDA SageAttention automatically; if it is not installed, the wrapper falls back seamlessly to Triton SageAttention → FlashAttention-2 → PyTorch SDPA.
 
 ## What has been tested
 

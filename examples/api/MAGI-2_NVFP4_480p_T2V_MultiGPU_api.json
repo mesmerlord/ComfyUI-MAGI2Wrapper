@@ -1,0 +1,132 @@
+{
+  "1": {
+    "inputs": {
+      "experts_per_batch": 0,
+      "token_chunk": 0,
+      "prefetch": true,
+      "fast_grouped_mm": true,
+      "ram_cache_gb": -1,
+      "vram_cache_gb": -1
+    },
+    "class_type": "MAGI2BlockSwap",
+    "_meta": {
+      "title": "MAGI-2  ·  Memory settings"
+    }
+  },
+  "11": {
+    "inputs": {
+      "gpus": "auto",
+      "speed_mode": "fast",
+      "gpu_ids": ""
+    },
+    "class_type": "MAGI2MultiGPU",
+    "_meta": {
+      "title": "MAGI-2  ·  Multi-GPU (2× / 4× / 8×)"
+    }
+  },
+  "2": {
+    "inputs": {
+      "model": "MAGI-2-NVFP4",
+      "swap": [
+        "1",
+        0
+      ],
+      "parallel": [
+        "11",
+        0
+      ],
+      "keep_cache": false
+    },
+    "class_type": "MAGI2ModelLoader",
+    "_meta": {
+      "title": "MAGI-2  ·  Load transformer"
+    }
+  },
+  "3": {
+    "inputs": {
+      "text_encoder": "auto",
+      "prompt": "Tracking shot from a low chase vehicle alongside a vintage silver rally coupe roaring across a rain-slicked mountain switchback at dusk. Headlights cut warm cones through drifting valley mist as the rear tires break traction around the hairpin, flinging bright arcs of water off the tarmac. The camera pans smoothly into the apex as the car straightens and accelerates out of frame. Hear a throaty boxer engine revving, tires hissing on wet asphalt, and gravel tapping the wheel wells. No music."
+    },
+    "class_type": "MAGI2TextEncode",
+    "_meta": {
+      "title": "MAGI-2  ·  Describe motion and sound"
+    }
+  },
+  "4": {
+    "inputs": {
+      "width": 848,
+      "height": 480,
+      "seconds": 5.0,
+      "fps": 12.5,
+      "steps": 16,
+      "seed": 74108,
+      "model": [
+        "2",
+        0
+      ],
+      "text": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "MAGI2Sampler",
+    "_meta": {
+      "title": "MAGI-2  ·  Sample video and audio"
+    }
+  },
+  "5": {
+    "inputs": {
+      "video_decoder": "turbo_vae",
+      "audio_decoder": "ear_vae.pyt",
+      "tile_size": 256,
+      "samples": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "MAGI2Decode",
+    "_meta": {
+      "title": "MAGI-2  ·  Decode picture and sound"
+    }
+  },
+  "6": {
+    "inputs": {
+      "fps": [
+        "5",
+        2
+      ],
+      "bit_depth": "auto",
+      "color_space": "sRGB",
+      "chroma_subsampling": "auto",
+      "codec": "none",
+      "images": [
+        "5",
+        0
+      ],
+      "audio": [
+        "5",
+        1
+      ]
+    },
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "Combine frames and audio"
+    }
+  },
+  "7": {
+    "inputs": {
+      "filename_prefix": "video/MAGI-2/nvfp4_480p_t2v_multigpu",
+      "format": "mp4",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video": [
+        "6",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Preview and save MP4"
+    }
+  }
+}

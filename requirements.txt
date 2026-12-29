@@ -9,3 +9,8 @@ Jinja2>=3.1
 psutil>=5.9
 huggingface_hub>=1.0
 gguf>=0.19.0,<0.20
+
+# Optional speedups (not required; automatic fallback to PyTorch / FlashAttention-2):
+# - triton: bundled with Linux CUDA PyTorch; enables fused INT8 W8A8 MoE GEMMs,
+#   Triton SageAttention, and fused mHC kernels.
+# - sageattention>=2.1: enables FP8 / FP16 CUDA SageAttention on RTX 30/40/50 & H200/B200.
