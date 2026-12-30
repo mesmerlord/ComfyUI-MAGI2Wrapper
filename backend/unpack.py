@@ -43,6 +43,19 @@ if triton is not None:
         v = tl.load(Q + idx).to(tl.int32)
         if KIND == "int8_tensorwise":
             tl.store(Out + idx, v.to(tl.float32) * tl.load(Scales + row))
+        elif KIND == "swiglu_53_convrot":
+            plane = ROWS * WIDTH
+            e = idx // plane
+            rem = idx % plane
+            f = rem // WIDTH
+            g = tl.load(Extra + (v & 31)).to(tl.float32)
+            u = tl.load(Lut + ((v >> 5) & 7)).to(tl.float32)
+            s_base = e * (2 * ROWS) + f
+            sg = tl.load(Scales + s_base)
+            su = tl.load(Scales + s_base + ROWS)
+            dst = e * (2 * plane) + rem
+            tl.store(Out + dst, (g * sg).to(tl.bfloat16))
+            tl.store(Out + dst + plane, (u * su).to(tl.bfloat16))
         else:
             if KIND == "convrot_w4a4":
                 # Sign-extend the low nibble. The high nibble is already signed.
@@ -57,6 +70,14 @@ if triton is not None:
                 s = _e4m3(tl.load(Scales + offset)) * tl.load(Extra + row // ROWS)
                 first = _e2m1(v >> 4)
                 second = _e2m1(v & 15)
+            elif KIND == "lm5_bp_convrot":
+                hb = tl.load(Extra + (idx >> 2)).to(tl.int32)
+                shift = (idx & 3) << 1
+                c0 = (v & 15) | (((hb >> shift) & 1) << 4)
+                c1 = ((v >> 4) & 15) | (((hb >> (shift + 1)) & 1) << 4)
+                first = tl.load(Lut + c0).to(tl.float32)
+                second = tl.load(Lut + c1).to(tl.float32)
+                s = tl.load(Scales + row)
             else:
                 rel = _e4m3(tl.load(Scales + idx // 8))
                 a = tl.load(Lut + (v & 15))
@@ -90,11 +111,26 @@ def _arguments(fmt, data):
             lut = data[3]
             if extra.shape == shapes and lut.shape == (16,) and lut.dtype == torch.float32:
                 return s.view(torch.uint8), extra, lut
+    if fmt == "swiglu_53_convrot" and len(data) == 4 and q.dtype == torch.uint8:
+        s, lut5, lut3 = data[1:4]
+        if (s.dtype == torch.float32 and s.shape == (*q.shape[:-2], q.shape[-2] * 2)
+                and lut5.dtype == torch.int8 and lut5.shape == (32,)
+                and lut3.dtype == torch.int8 and lut3.shape == (8,)):
+            return s, lut5, lut3
+    if fmt == "lm5_bp_convrot" and len(data) == 4 and q.dtype == torch.uint8:
+        hi, s, lut5 = data[1:4]
+        if (q.shape[-1] % 4 == 0
+                and hi.dtype == torch.uint8 and hi.shape == (*shapes, q.shape[-1] // 4)
+                and s.dtype == torch.float32 and s.shape == shapes
+                and lut5.dtype == torch.int8 and lut5.shape == (32,)):
+            return s, hi, lut5
     return None
 
 
 def fast_unpack(fmt, data):
     """Return one contiguous BF16 tensor or None to request portable decoding."""
+    if not data:
+        return None
     q = data[0]
     if (triton is None or not q.is_cuda or torch.version.hip or q.ndim not in (2, 3)
             or (q.device, fmt) in _failed or not 0 < q.numel() < 2**30
@@ -105,10 +141,15 @@ def fast_unpack(fmt, data):
     args = _arguments(fmt, data)
     if args is None:
         return None
-    k = q.shape[-1] * (1 if fmt == "int8_tensorwise" else 2)
+    if fmt == "swiglu_53_convrot":
+        out_shape = (*q.shape[:-2], q.shape[-2] * 2, q.shape[-1])
+    elif fmt == "int8_tensorwise":
+        out_shape = q.shape
+    else:
+        out_shape = (*q.shape[:-1], q.shape[-1] * 2)
     try:
         with torch.cuda.device(q.device):
-            out = q.new_empty((*q.shape[:-1], k), dtype=torch.bfloat16)
+            out = q.new_empty(out_shape, dtype=torch.bfloat16)
             _unpack_kernel[(q.numel() // 1024,)](
                 q, *args, out, fmt, q.shape[-1], q.shape[-2], 1024, num_warps=4)
         return out

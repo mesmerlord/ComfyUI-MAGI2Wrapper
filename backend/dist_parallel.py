@@ -62,6 +62,115 @@ if triton is not None:
         scale = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to(tl.float32, bitcast=True)
         tl.store(Y_ptr + row * D + offs, (q * scale).to(Y_ptr.dtype.element_ty), mask=mask)
 
+    @triton.jit
+    def _comm_pack_qkv_int8_kernel(
+        Q_ptr, K_ptr, V_ptr, Pack_ptr,
+        S_LOCAL, HQ: tl.constexpr, HKV: tl.constexpr,
+        HQ_W: tl.constexpr, HKV_W: tl.constexpr, HTOT_W: tl.constexpr,
+        D: tl.constexpr, STRIDE: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        """Fused (Q, K, V) [S_local, H, D] -> packed INT8 [W, S_local, HTOT_W, D+4] with ZERO BF16 staging."""
+        pid = tl.program_id(0).to(tl.int64)
+        h_slot = pid % HTOT_W
+        tmp = pid // HTOT_W
+        s = tmp % S_LOCAL
+        peer = tmp // S_LOCAL
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        if h_slot < HQ_W:
+            src_h = peer * HQ_W + h_slot
+            x = tl.load(Q_ptr + (s * HQ + src_h) * D + offs, mask=mask, other=0.0).to(tl.float32)
+        elif h_slot < HQ_W + HKV_W:
+            src_h = peer * HKV_W + (h_slot - HQ_W)
+            x = tl.load(K_ptr + (s * HKV + src_h) * D + offs, mask=mask, other=0.0).to(tl.float32)
+        else:
+            src_h = peer * HKV_W + (h_slot - HQ_W - HKV_W)
+            x = tl.load(V_ptr + (s * HKV + src_h) * D + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(x))
+        scale = tl.maximum(amax / 127.0, 1e-12)
+        q = tl.clamp(_libdevice.rint(x * (1.0 / scale)), -127.0, 127.0).to(tl.int8)
+        base = Pack_ptr + pid * STRIDE
+        tl.store(base + offs, q.to(tl.uint8, bitcast=True), mask=mask)
+        u = scale.to(tl.uint32, bitcast=True)
+        tl.store(base + D + 0, (u & 0xFF).to(tl.uint8))
+        tl.store(base + D + 1, ((u >> 8) & 0xFF).to(tl.uint8))
+        tl.store(base + D + 2, ((u >> 16) & 0xFF).to(tl.uint8))
+        tl.store(base + D + 3, ((u >> 24) & 0xFF).to(tl.uint8))
+
+    @triton.jit
+    def _comm_unpack_qkv_int8_kernel(
+        Pack_ptr, Q_ptr, K_ptr, V_ptr,
+        HQ_W: tl.constexpr, HKV_W: tl.constexpr, HTOT_W: tl.constexpr,
+        D: tl.constexpr, STRIDE: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        """Fused packed INT8 [S_total, HTOT_W, D+4] -> (Q_out, K_out, V_out) with ZERO BF16 staging."""
+        pid = tl.program_id(0).to(tl.int64)
+        h_slot = pid % HTOT_W
+        row = pid // HTOT_W
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        base = Pack_ptr + pid * STRIDE
+        q = tl.load(base + offs, mask=mask, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+        b0 = tl.load(base + D + 0).to(tl.uint32)
+        b1 = tl.load(base + D + 1).to(tl.uint32)
+        b2 = tl.load(base + D + 2).to(tl.uint32)
+        b3 = tl.load(base + D + 3).to(tl.uint32)
+        scale = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to(tl.float32, bitcast=True)
+        val = (q * scale).to(Q_ptr.dtype.element_ty)
+        if h_slot < HQ_W:
+            tl.store(Q_ptr + (row * HQ_W + h_slot) * D + offs, val, mask=mask)
+        elif h_slot < HQ_W + HKV_W:
+            tl.store(K_ptr + (row * HKV_W + (h_slot - HQ_W)) * D + offs, val, mask=mask)
+        else:
+            tl.store(V_ptr + (row * HKV_W + (h_slot - HQ_W - HKV_W)) * D + offs, val, mask=mask)
+
+    @triton.jit
+    def _comm_pack_s2h_int8_kernel(
+        X_ptr, Pack_ptr, S_LOCAL, H: tl.constexpr, H_LOCAL: tl.constexpr,
+        D: tl.constexpr, STRIDE: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        """Fused transpose [S_local, W, H_local, D] -> [W, S_local, H_local, D+4] INT8 pack."""
+        pid = tl.program_id(0).to(tl.int64)
+        hl = pid % H_LOCAL
+        tmp = pid // H_LOCAL
+        s = tmp % S_LOCAL
+        peer = tmp // S_LOCAL
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(X_ptr + (s * H + peer * H_LOCAL + hl) * D + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(x))
+        scale = tl.maximum(amax / 127.0, 1e-12)
+        q = tl.clamp(_libdevice.rint(x * (1.0 / scale)), -127.0, 127.0).to(tl.int8)
+        base = Pack_ptr + pid * STRIDE
+        tl.store(base + offs, q.to(tl.uint8, bitcast=True), mask=mask)
+        u = scale.to(tl.uint32, bitcast=True)
+        tl.store(base + D + 0, (u & 0xFF).to(tl.uint8))
+        tl.store(base + D + 1, ((u >> 8) & 0xFF).to(tl.uint8))
+        tl.store(base + D + 2, ((u >> 16) & 0xFF).to(tl.uint8))
+        tl.store(base + D + 3, ((u >> 24) & 0xFF).to(tl.uint8))
+
+    @triton.jit
+    def _comm_unpack_h2s_int8_kernel(
+        Pack_ptr, Out_ptr, S_LOCAL, H: tl.constexpr, H_LOCAL: tl.constexpr,
+        D: tl.constexpr, STRIDE: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        """Fused INT8 unpack + transpose [W, S_local, H_local, D+4] -> [S_local, H, D]."""
+        pid = tl.program_id(0).to(tl.int64)
+        hl = pid % H_LOCAL
+        tmp = pid // H_LOCAL
+        s = tmp % S_LOCAL
+        peer = tmp // S_LOCAL
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        base = Pack_ptr + pid * STRIDE
+        q = tl.load(base + offs, mask=mask, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+        b0 = tl.load(base + D + 0).to(tl.uint32)
+        b1 = tl.load(base + D + 1).to(tl.uint32)
+        b2 = tl.load(base + D + 2).to(tl.uint32)
+        b3 = tl.load(base + D + 3).to(tl.uint32)
+        scale = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to(tl.float32, bitcast=True)
+        tl.store(Out_ptr + (s * H + peer * H_LOCAL + hl) * D + offs, (q * scale).to(Out_ptr.dtype.element_ty), mask=mask)
+
 
 class DistContext:
     """Process-group context and low-overhead collective helpers for one rank."""
@@ -181,6 +290,31 @@ class DistContext:
         if h % ws:
             raise ValueError(f"Heads {h} not divisible by world_size {ws}")
         h_local = h // ws
+        if (
+            self.quant_comm == "int8"
+            and triton is not None
+            and x.is_cuda
+            and not torch.version.hip
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and d <= 2048
+        ):
+            xc = x.contiguous()
+            stride = d + 4
+            total_rows = ws * s_local * h_local
+            p_send = self._get_buf("a2a_pack_s", (ws, s_local, h_local, stride), torch.uint8)
+            p_recv = self._get_buf("a2a_pack_r", (ws, s_local, h_local, stride), torch.uint8)
+            recv_buf = self._get_buf(f"{buf_tag}_recv", (ws * s_local, h_local, d), x.dtype)
+            block_d = triton.next_power_of_2(d)
+            with torch.cuda.device(self.device):
+                _comm_pack_s2h_int8_kernel[(total_rows,)](
+                    xc, p_send, s_local, H=h, H_LOCAL=h_local, D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4
+                )
+            dist.all_to_all_single(p_recv, p_send, group=self.group)
+            with torch.cuda.device(self.device):
+                _comm_unpack_int8_kernel[(total_rows,)](
+                    p_recv, recv_buf.reshape(total_rows, d), total_rows, D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4
+                )
+            return recv_buf
         send_buf = self._get_buf(f"{buf_tag}_send", (ws, s_local, h_local, d), x.dtype)
         recv_buf = self._get_buf(f"{buf_tag}_recv", (ws, s_local, h_local, d), x.dtype)
         send_buf.copy_(x.view(s_local, ws, h_local, d).transpose(0, 1))
@@ -194,11 +328,37 @@ class DistContext:
         ws = self.world_size
         s_total, h_local, d = x.shape
         s_local = s_total // ws
+        h = ws * h_local
+        if (
+            self.quant_comm == "int8"
+            and triton is not None
+            and x.is_cuda
+            and not torch.version.hip
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and d <= 2048
+        ):
+            xc = x.contiguous()
+            stride = d + 4
+            total_rows = ws * s_local * h_local
+            p_send = self._get_buf("a2a_pack_s", (ws, s_local, h_local, stride), torch.uint8)
+            p_recv = self._get_buf("a2a_pack_r", (ws, s_local, h_local, stride), torch.uint8)
+            out = self._get_buf(f"{buf_tag}_out", (s_local, h, d), x.dtype)
+            block_d = triton.next_power_of_2(d)
+            with torch.cuda.device(self.device):
+                _comm_pack_int8_kernel[(total_rows,)](
+                    xc.reshape(total_rows, d), p_send, total_rows, D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4
+                )
+            dist.all_to_all_single(p_recv, p_send, group=self.group)
+            with torch.cuda.device(self.device):
+                _comm_unpack_h2s_int8_kernel[(total_rows,)](
+                    p_recv, out, s_local, H=h, H_LOCAL=h_local, D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4
+                )
+            return out
         send_buf = x.contiguous().view(ws, s_local, h_local, d)
         recv_buf = self._get_buf(f"{buf_tag}_recv", (ws, s_local, h_local, d), x.dtype)
         self._a2a(send_buf, recv_buf)
-        out = self._get_buf(f"{buf_tag}_out", (s_local, ws * h_local, d), x.dtype)
-        out.copy_(recv_buf.transpose(0, 1).reshape(s_local, ws * h_local, d))
+        out = self._get_buf(f"{buf_tag}_out", (s_local, h, d), x.dtype)
+        out.copy_(recv_buf.transpose(0, 1).reshape(s_local, h, d))
         return out
 
     def seq_to_head_qkv(
@@ -213,6 +373,38 @@ class DistContext:
         hq_w = hq // ws
         hkv_w = hkv // ws
         htot_w = hq_w + 2 * hkv_w
+
+        if (
+            self.quant_comm == "int8"
+            and triton is not None
+            and q.is_cuda
+            and not torch.version.hip
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and d <= 2048
+        ):
+            qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+            stride = d + 4
+            total_rows = ws * s_local * htot_w
+            p_send = self._get_buf("a2a_pack_s", (ws, s_local, htot_w, stride), torch.uint8)
+            p_recv = self._get_buf("a2a_pack_r", (ws, s_local, htot_w, stride), torch.uint8)
+            block_d = triton.next_power_of_2(d)
+            with torch.cuda.device(self.device):
+                _comm_pack_qkv_int8_kernel[(total_rows,)](
+                    qc, kc, vc, p_send, s_local,
+                    HQ=hq, HKV=hkv, HQ_W=hq_w, HKV_W=hkv_w, HTOT_W=htot_w,
+                    D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4,
+                )
+            dist.all_to_all_single(p_recv, p_send, group=self.group)
+            q_out = self._get_buf("q_full", (ws * s_local, hq_w, d), q.dtype)
+            k_out = self._get_buf("k_full", (ws * s_local, hkv_w, d), q.dtype)
+            v_out = self._get_buf("v_full", (ws * s_local, hkv_w, d), q.dtype)
+            with torch.cuda.device(self.device):
+                _comm_unpack_qkv_int8_kernel[(total_rows,)](
+                    p_recv, q_out, k_out, v_out,
+                    HQ_W=hq_w, HKV_W=hkv_w, HTOT_W=htot_w,
+                    D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4,
+                )
+            return q_out, k_out, v_out
 
         send_buf = self._get_buf("qkv_send", (ws, s_local, htot_w, d), q.dtype)
         recv_buf = self._get_buf("qkv_recv", (ws, s_local, htot_w, d), q.dtype)
@@ -231,6 +423,71 @@ class DistContext:
         k_out.copy_(flat[:, hq_w : hq_w + hkv_w, :])
         v_out.copy_(flat[:, hq_w + hkv_w :, :])
         return q_out, k_out, v_out
+
+    def seq_to_head_async(self, x: torch.Tensor, *, buf_tag: str = "moe_s2h"):
+        """Launch seq_to_head on dedicated comm_stream so compute_stream can run local FFNs in parallel.
+
+        With quant_comm='int8' (fast mode), packs directly into compact INT8 uint8 buffers (avoiding
+        the large BF16 shared_send slab and halving PCIe collective volume) and runs All-to-All + INT8
+        unpack on comm_stream. With quant_comm='none' (lossless mode), transfers pure BF16 bit-exactly.
+
+        Returns (recv_view, ready_event) where caller must do current_stream.wait_event(ready_event)
+        before reading recv_view.
+        """
+        if self.world_size == 1:
+            return x, None
+        if self.comm_stream is None:
+            return self.seq_to_head(x, buf_tag=buf_tag), None
+        ws = self.world_size
+        s_local, h, d = x.shape
+        if h % ws:
+            raise ValueError(f"Heads {h} not divisible by world_size {ws}")
+        h_local = h // ws
+        main_stream = torch.cuda.current_stream(self.device)
+
+        if (
+            self.quant_comm == "int8"
+            and triton is not None
+            and x.is_cuda
+            and not torch.version.hip
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and d <= 2048
+        ):
+            xc = x.contiguous()
+            stride = d + 4
+            total_rows = ws * s_local * h_local
+            p_send = self._get_buf("a2a_pack_s", (ws, s_local, h_local, stride), torch.uint8)
+            p_recv = self._get_buf("a2a_pack_r", (ws, s_local, h_local, stride), torch.uint8)
+            out_buf = self._get_buf(f"{buf_tag}_recv", (ws * s_local, h_local, d), x.dtype)
+            block_d = triton.next_power_of_2(d)
+            with torch.cuda.device(self.device):
+                _comm_pack_s2h_int8_kernel[(total_rows,)](
+                    xc, p_send, s_local, H=h, H_LOCAL=h_local, D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4
+                )
+            input_ready = main_stream.record_event()
+            with torch.cuda.device(self.device), torch.cuda.stream(self.comm_stream):
+                self.comm_stream.wait_event(input_ready)
+                p_send.record_stream(self.comm_stream)
+                p_recv.record_stream(self.comm_stream)
+                out_buf.record_stream(self.comm_stream)
+                dist.all_to_all_single(p_recv, p_send, group=self.group)
+                _comm_unpack_int8_kernel[(total_rows,)](
+                    p_recv, out_buf.reshape(total_rows, d), total_rows, D=d, STRIDE=stride, BLOCK_D=block_d, num_warps=4
+                )
+                done_event = self.comm_stream.record_event()
+            return out_buf, done_event
+
+        send_buf = self._get_buf(f"{buf_tag}_send", (ws, s_local, h_local, d), x.dtype)
+        recv_buf = self._get_buf(f"{buf_tag}_recv", (ws, s_local, h_local, d), x.dtype)
+        send_buf.copy_(x.view(s_local, ws, h_local, d).transpose(0, 1))
+        input_ready = main_stream.record_event()
+        with torch.cuda.device(self.device), torch.cuda.stream(self.comm_stream):
+            self.comm_stream.wait_event(input_ready)
+            send_buf.record_stream(self.comm_stream)
+            recv_buf.record_stream(self.comm_stream)
+            self._a2a(send_buf, recv_buf)
+            done_event = self.comm_stream.record_event()
+        return recv_buf.view(ws * s_local, h_local, d), done_event
 
     def gather_rows(self, x_local: torch.Tensor) -> torch.Tensor:
         """[S_local, C] -> [S_total, C] across all ranks."""

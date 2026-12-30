@@ -22,6 +22,10 @@ def fixtures(shape):
     yield "nvfp4", (q.view(torch.uint8), fp8, torch.rand(q.shape[:-2]))
     lut = torch.arange(-8, 8, dtype=torch.float32) * 0.5
     yield "asym_w4a8_int8", (q, fp8, s, lut)
+    lut5 = torch.linspace(-127, 127, 32).round().to(torch.int8)
+    lut3 = torch.linspace(-127, 127, 8).round().to(torch.int8)
+    yield "swiglu_53_convrot", (q.view(torch.uint8), torch.rand(*prefix[:-1], prefix[-1] * 2), lut5, lut3)
+    yield "lm5_bp_convrot", (q.view(torch.uint8), torch.randint(0, 256, (*prefix, k // 4), dtype=torch.uint8), s, lut5)
 
 
 class UnpackTest(unittest.TestCase):

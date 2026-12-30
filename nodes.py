@@ -259,7 +259,7 @@ class MAGI2ModelLoader:
             "parallel": ("MAGI2_PARALLEL",),
             "protect_dense_int8": (["auto", "download", "off"], {
                 "default": "auto",
-                "tooltip": "Protect the 304 non-routed dense backbone tensors (3.76% of the model: attention QKV/O_proj, first/last layers, shared/modality MLPs) in INT8 on 4-bit checkpoints (W4A8/NVFP4/INT4) to prevent glowing-eye/specular artifacts without re-quantizing. 'auto' enables automatically if non_routed_int8.safetensors or a sibling MAGI-2-INT8-ConvRot folder is present; 'download' streams only the 18 GB INT8 dense overlay via HTTP Range once; 'off' uses raw 4-bit weights.",
+                "tooltip": "Protect the 304 non-routed dense backbone tensors (3.76% of the model: attention QKV/O_proj, first/last layers, shared/modality MLPs) in INT8 on 4-bit checkpoints (W4A8/NVFP4/INT4) to prevent glowing-eye/specular artifacts without re-quantizing. Automatically skipped on checkpoints that already protect dense weights in INT8/BF16 (SwiGLU-535, INT8-ConvRot, BF16). 'auto' enables if non_routed_int8.safetensors or a sibling MAGI-2-INT8-ConvRot folder is present; 'download' streams only the 18 GB INT8 dense overlay via HTTP Range once; 'off' uses raw 4-bit weights.",
             }),
         }}
 

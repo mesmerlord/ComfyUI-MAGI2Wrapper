@@ -47,6 +47,15 @@ from .grouped import (
 )
 from .magi2_config import ModelConfig
 from .nvfp4_int8 import unpack_nvfp4_to_int8
+from .swiglu535 import (
+    fused_swiglu53_gate_up_swiglu,
+    fused_swiglu53_gate_up_swiglu_prequant,
+    rotate256_quant_int8,
+    should_use_fused_gate_up,
+    swiglu7_rot256_quant_int8,
+    unpack_lm5_bp_to_int8,
+    unpack_swiglu53_to_int8,
+)
 from .w4a8_int8 import unpack_asym_w4a8_to_int8
 from .sampler import _noise, _storage_bytes, lengths
 from .sharded_weights import (
@@ -202,6 +211,9 @@ def _run_expert_batch_fast(
     limit: int,
     acc: torch.Tensor,
     gemm_backend: str,
+    *,
+    head_q: Optional[torch.Tensor] = None,
+    head_s: Optional[torch.Tensor] = None,
 ) -> None:
     idx = tokens_idx[begin:end]
     use_int8_w8a8 = gemm_backend == "int8_w8a8"
@@ -220,10 +232,103 @@ def _run_expert_batch_fast(
     for lo, hi, offset, count, sizes in _expert_chunks(lengths_batch, limit):
         gs_sub = _slice_bank(gate.fmt, gs, lo, hi)
         ds_sub = _slice_bank(down.fmt, ds, lo, hi)
+
+        # Dedicated adaptive SwiGLU-535 path: fused 5+3+SwiGLU7+Rot256Q (default) or
+        # 2-step zero-float LUT unpack + W8A8 + fused SwiGLU7+Rot256Q (when MAGI2_SWIGLU535_MODE=2step).
+        # When (head_q, head_s) are pre-quantized once per head via rotate256_quant_int8,
+        # gather INT8 directly (0.5x gather bytes, 0x redundant per-token quantization).
+        if (
+            use_int8_w8a8
+            and gate.fmt == "swiglu_53_convrot"
+            and down.fmt == "lm5_bp_convrot"
+            and head.is_cuda
+        ):
+            wg_i8 = None
+            wd_i8 = None
+            for sub in range(0, count, limit):
+                start = offset + sub
+                stop = min(start + limit, offset + count)
+                take = idx[start:stop]
+                grp = FastGroups(sizes if sizes is not None else (stop - start,))
+
+                if head_q is not None:
+                    xq = head_q.index_select(0, take)
+                    xs = head_s.index_select(0, take)
+                    inp = None
+                else:
+                    xq = xs = None
+                    inp = head.index_select(0, take)
+
+                preq = None
+                args_fb = None
+                if should_use_fused_gate_up(grp):
+                    hidden = (
+                        fused_swiglu53_gate_up_swiglu_prequant(xq, xs, gs_sub, grp)
+                        if xq is not None
+                        else fused_swiglu53_gate_up_swiglu(inp, gs_sub, grp)
+                    )
+                    if hidden is not None:
+                        xq = xs = inp = None
+                        preq = rotate256_quant_int8(hidden)
+                        if preq is None:
+                            args_fb = rotate(hidden) if down.rotated else hidden
+                        del hidden
+                if preq is None and args_fb is None:
+                    if wg_i8 is None:
+                        wg_i8 = unpack_swiglu53_to_int8(gs_sub)
+                    if wg_i8 is not None:
+                        pair = (
+                            fast_grouped_mm_int8_w8a8_prequant(xq, xs, wg_i8[0], wg_i8[1], grp)
+                            if xq is not None
+                            else fast_grouped_mm_int8_w8a8(inp, wg_i8[0], wg_i8[1], grp)
+                        )
+                    else:
+                        pair = None
+                    if pair is None:
+                        if inp is None:
+                            inp = rotate(head.index_select(0, take)) if gate.rotated else head.index_select(0, take)
+                        wg_bf = unpack(gate.fmt, gs_sub)
+                        pair = fast_grouped_mm(inp, wg_bf, grp, backend="cublas")
+                        del wg_bf
+                    xq = xs = inp = None
+                    if stop == offset + count:
+                        wg_i8 = None
+                    preq = swiglu7_rot256_quant_int8(pair)
+                    if preq is None:
+                        args_fb = (
+                            swiglu7_rotate(pair, fast=True)
+                            if fuse_rot
+                            else rotate(swiglu7(pair, fast=options.fast_grouped_mm))
+                        )
+                    del pair
+
+                if wd_i8 is None:
+                    wd_i8 = unpack_lm5_bp_to_int8(ds_sub)
+                y = None
+                if wd_i8 is not None:
+                    if preq is not None:
+                        y = fast_grouped_mm_int8_w8a8_prequant(preq[0], preq[1], wd_i8[0], wd_i8[1], grp)
+                    else:
+                        y = fast_grouped_mm_int8_w8a8(args_fb, wd_i8[0], wd_i8[1], grp)
+                if y is None:
+                    if args_fb is None:
+                        args_fb = preq[0].float().mul_(preq[1][:, None]).to(torch.bfloat16)
+                    wd_bf = unpack(down.fmt, ds_sub)
+                    y = fast_grouped_mm(args_fb, wd_bf, grp, backend="cublas")
+                    del wd_bf
+
+                scale = weights[begin + start : begin + stop]
+                weighted_scatter_add(acc, take, y, scale, fast=options.fast_grouped_mm)
+                del preq, args_fb, y
+            wg_i8 = wd_i8 = None
+            continue
+
         wg = wg_i8 = None
         if not fuse_gate:
             if use_int8_w8a8 and gate.fmt == "asym_w4a8_int8":
                 wg_i8 = unpack_asym_w4a8_to_int8(gs_sub)
+            elif use_int8_w8a8 and gate.fmt == "swiglu_53_convrot":
+                wg_i8 = unpack_swiglu53_to_int8(gs_sub)
             elif use_int8_w8a8 and gate.fmt == "nvfp4":
                 wg_i8 = unpack_nvfp4_to_int8(gs_sub)
             if wg_i8 is None:
@@ -234,29 +339,51 @@ def _run_expert_batch_fast(
             stop = min(start + limit, offset + count)
             take = idx[start:stop]
             grp = FastGroups(sizes if sizes is not None else (stop - start,))
-            inp = head.index_select(0, take)
+
+            if head_q is not None and (fuse_gate or wg_i8 is not None):
+                xq = head_q.index_select(0, take)
+                xs = head_s.index_select(0, take)
+                inp = None
+            else:
+                xq = xs = None
+                if head_q is not None:
+                    inp = rotate(head.index_select(0, take)) if gate.rotated else head.index_select(0, take)
+                else:
+                    inp = head.index_select(0, take)
 
             if fuse_gate:
                 pair = None
                 if use_int8_w8a8:
-                    pair = fast_grouped_mm_int8_w8a8(inp, gs_sub[0], gs_sub[1], grp)
+                    pair = (
+                        fast_grouped_mm_int8_w8a8_prequant(xq, xs, gs_sub[0], gs_sub[1], grp)
+                        if xq is not None
+                        else fast_grouped_mm_int8_w8a8(inp, gs_sub[0], gs_sub[1], grp)
+                    )
                 if pair is None:
+                    if inp is None:
+                        inp = rotate(head.index_select(0, take)) if gate.rotated else head.index_select(0, take)
                     pair = grouped_mm_int8(inp, gs_sub[0], gs_sub[1], grp.counts, fast=True)
             elif wg_i8 is not None:
-                pair = fast_grouped_mm_int8_w8a8(inp, wg_i8[0], wg_i8[1], grp)
+                pair = (
+                    fast_grouped_mm_int8_w8a8_prequant(xq, xs, wg_i8[0], wg_i8[1], grp)
+                    if xq is not None
+                    else fast_grouped_mm_int8_w8a8(inp, wg_i8[0], wg_i8[1], grp)
+                )
                 if pair is None:
+                    if inp is None:
+                        inp = rotate(head.index_select(0, take)) if gate.rotated else head.index_select(0, take)
                     wg = unpack(gate.fmt, gs_sub)
                     pair = fast_grouped_mm(inp, wg, grp, backend="cublas")
             else:
                 pair = fast_grouped_mm(inp, wg, grp, backend=gemm_backend)
-            del inp
+            xq = xs = inp = None
             if stop == offset + count:
                 wg = wg_i8 = None
 
             args = None
             preq = None
-            if use_int8_w8a8 and not down.rotated and (down.fmt == "nvfp4" or fuse_down):
-                preq = swiglu7_quant_int8(pair)
+            if use_int8_w8a8 and (fuse_down or down.fmt in ("nvfp4", "asym_w4a8_int8", "lm5_bp_convrot")):
+                preq = swiglu7_rot256_quant_int8(pair) if down.rotated else swiglu7_quant_int8(pair)
             if preq is None:
                 if fuse_rot:
                     args = swiglu7_rotate(pair, fast=True)
@@ -278,13 +405,14 @@ def _run_expert_batch_fast(
                         args = preq[0].float().mul_(preq[1][:, None]).to(torch.bfloat16)
                     y = grouped_mm_int8(args, ds_sub[0], ds_sub[1], grp.counts, fast=True)
             else:
-                if use_int8_w8a8 and down.fmt in ("nvfp4", "asym_w4a8_int8"):
+                if use_int8_w8a8 and down.fmt in ("nvfp4", "asym_w4a8_int8", "lm5_bp_convrot"):
                     if wd_i8 is None:
-                        wd_i8 = (
-                            unpack_asym_w4a8_to_int8(ds_sub)
-                            if down.fmt == "asym_w4a8_int8"
-                            else unpack_nvfp4_to_int8(ds_sub)
-                        )
+                        if down.fmt == "asym_w4a8_int8":
+                            wd_i8 = unpack_asym_w4a8_to_int8(ds_sub)
+                        elif down.fmt == "lm5_bp_convrot":
+                            wd_i8 = unpack_lm5_bp_to_int8(ds_sub)
+                        else:
+                            wd_i8 = unpack_nvfp4_to_int8(ds_sub)
                     if wd_i8 is not None:
                         if preq is not None:
                             y = fast_grouped_mm_int8_w8a8_prequant(preq[0], preq[1], wd_i8[0], wd_i8[1], grp)
@@ -350,9 +478,31 @@ def _dist_experts(
     counts_all = torch.stack(count_rows).tolist()
     del count_rows
 
-    if gate.rotated:
+    use_int8_w8a8 = gemm_backend == "int8_w8a8"
+    prequant_rotated_heads = (
+        use_int8_w8a8
+        and gate.rotated
+        and x_heads.is_cuda
+        and d % 256 == 0
+        and (
+            gate.fmt in ("swiglu_53_convrot", "asym_w4a8_int8")
+            or (gate.fmt == "int8_tensorwise" and options.fast_grouped_mm)
+        )
+    )
+    if gate.rotated and not prequant_rotated_heads:
         for chunk in x_heads.split(options.token_chunk):
             chunk.copy_(rotate(chunk))
+
+    def _prepare_head(head: torch.Tensor) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not prequant_rotated_heads:
+            return None, None
+        head_in = head if head.stride(1) == 1 else head.contiguous()
+        head_preq = rotate256_quant_int8(head_in)
+        if head_preq is not None:
+            return head_preq
+        for chunk in head.split(options.token_chunk):
+            chunk.copy_(rotate(chunk))
+        return None, None
 
     triton_swiglu = can_use_triton_swiglu(x_heads.device, x_heads.dtype)
     limit = min(32768, max(4096, options.token_chunk * (32 if triton_swiglu else 8)))
@@ -368,6 +518,7 @@ def _dist_experts(
                 out[:, h].zero_()
                 continue
             head = x_heads[:, h]
+            head_q, head_s = _prepare_head(head)
             tokens_h = tokens_by_head[h]
             weights_h = weights_by_head[h]
             acc = torch.zeros(rows, d, device=x_heads.device, dtype=torch.float32)
@@ -383,10 +534,11 @@ def _dist_experts(
                 _run_expert_batch_fast(
                     head, tokens_h, weights_h, begin, begin + total, lengths_b,
                     gs, ds, gate, down, options, fast_limit, acc, gemm_backend,
+                    head_q=head_q, head_s=head_s,
                 )
                 begin += total
             out[:, h].copy_(acc)
-            del acc
+            del acc, head_q, head_s
             tokens_by_head[h] = weights_by_head[h] = None
         prefetcher.release()
         return out
@@ -411,17 +563,19 @@ def _dist_experts(
     prefetch = options.prefetch and x_heads.is_cuda
     with BankReader(gate, down, x_heads.device, prefetch, staging=staging) as reader:
         cur_h = -1
-        acc = head = tokens_h = weights_h = None
+        acc = head = head_q = head_s = tokens_h = weights_h = None
         events = []
         for (h, lo, hi, lengths_b, begin, end), (gs, ds) in zip(schedule, reader.batches(raw_spans)):
             if h != cur_h:
                 if cur_h >= 0:
                     out[:, cur_h].copy_(acc)
-                    del acc
+                    del acc, head_q, head_s
+                    head_q = head_s = None
                     tokens_by_head[cur_h] = weights_by_head[cur_h] = None
                 interrupt()
                 cur_h = h
                 head = x_heads[:, h]
+                head_q, head_s = _prepare_head(head)
                 tokens_h = tokens_by_head[h]
                 weights_h = weights_by_head[h]
                 acc = torch.zeros(rows, d, device=x_heads.device, dtype=torch.float32)
@@ -430,13 +584,14 @@ def _dist_experts(
             _run_expert_batch_fast(
                 head, tokens_h, weights_h, begin, end, lengths_b,
                 gs, ds, gate, down, options, limit, acc, gemm_backend,
+                head_q=head_q, head_s=head_s,
             )
             if reader.pool is not None:
                 events.append(torch.cuda.current_stream(x_heads.device).record_event())
             del gs, ds
         if cur_h >= 0:
             out[:, cur_h].copy_(acc)
-            del acc
+            del acc, head_q, head_s
     return out
 
 
@@ -451,6 +606,7 @@ def _dist_mlp(
     staging: Optional[PinnedStaging] = None,
     prefetcher: Optional[LayerMoEPrefetcher] = None,
     gemm_backend: str = "triton_v2",
+    overlap_comm: bool = False,
 ) -> torch.Tensor:
     fp16_fast = gemm_backend in ("fp16_fast", "triton_fp16")
     for sl, _, sizes in chunks(ctx.sizes, options.token_chunk):
@@ -468,8 +624,24 @@ def _dist_mlp(
 
     split_out = module.split_linear(x, options.token_chunk, rotated=pre_rotated, fp16_fast=fp16_fast)
     split_heads = split_out.view(len(x), module.moe_mlp.num_heads, module.moe_mlp.d_head)
-    routed_in = dist_ctx.seq_to_head(split_heads, buf_tag="moe_s2h")
-    del split_out, split_heads
+
+    if dist_ctx.is_distributed and overlap_comm and dist_ctx.comm_stream is not None:
+        routed_in, comm_ev = dist_ctx.seq_to_head_async(split_heads, buf_tag="moe_s2h")
+        del split_out, split_heads
+        shared = _ffn(
+            x, module.shared_gate_up_proj, module.shared_down_proj, [len(x)], options,
+            rotated=pre_rotated, fp16_fast=fp16_fast,
+        )
+        _ffn(
+            x, module.modality_gate_up_proj, module.modality_down_proj, ctx.sizes, options,
+            add_to=shared, rotated=pre_rotated, fp16_fast=fp16_fast,
+        )
+        if comm_ev is not None:
+            torch.cuda.current_stream(x.device).wait_event(comm_ev)
+    else:
+        routed_in = dist_ctx.seq_to_head(split_heads, buf_tag="moe_s2h")
+        del split_out, split_heads
+        shared = None
 
     routed_heads = _dist_experts(
         module.moe_mlp,
@@ -486,14 +658,15 @@ def _dist_mlp(
     routed = module.merge_linear(routed_seq, options.token_chunk, fp16_fast=fp16_fast)
     del routed_seq
 
-    shared = _ffn(
-        x, module.shared_gate_up_proj, module.shared_down_proj, [len(x)], options,
-        rotated=pre_rotated, fp16_fast=fp16_fast,
-    )
-    _ffn(
-        x, module.modality_gate_up_proj, module.modality_down_proj, ctx.sizes, options,
-        add_to=shared, rotated=pre_rotated, fp16_fast=fp16_fast,
-    )
+    if shared is None:
+        shared = _ffn(
+            x, module.shared_gate_up_proj, module.shared_down_proj, [len(x)], options,
+            rotated=pre_rotated, fp16_fast=fp16_fast,
+        )
+        _ffn(
+            x, module.modality_gate_up_proj, module.modality_down_proj, ctx.sizes, options,
+            add_to=shared, rotated=pre_rotated, fp16_fast=fp16_fast,
+        )
     return routed.add_(shared)
 
 
@@ -593,6 +766,7 @@ def run_dist_layer(
     attn_backend: str = "fa2",
     gemm_backend: str = "triton_v2",
     use_fused_ops: bool = True,
+    overlap_comm: bool = False,
     layer_timings: Optional[dict] = None,
     overlay: Optional[DenseOverlay] = None,
 ) -> torch.Tensor:
@@ -638,6 +812,7 @@ def run_dist_layer(
             out = _dist_mlp(
                 layer.mlp, x, ctx_local, dist_ctx, options, interrupt,
                 staging=staging, prefetcher=prefetcher, gemm_backend=gemm_backend,
+                overlap_comm=overlap_comm,
             )
             del x
             mhc_post_inplace(s, out, post, res, fast=use_fused_ops)
@@ -674,6 +849,7 @@ class DistStreamingTransformer:
         attn_backend: str = "fa2",
         gemm_backend: str = "triton_v2",
         use_fused_ops: bool = True,
+        overlap_comm: bool = False,
         dense_overlay: Optional[Path] = None,
     ) -> None:
         self.cfg = cfg or load_magi2_config().arch_config
@@ -684,6 +860,7 @@ class DistStreamingTransformer:
         self.attn_backend = attn_backend
         self.gemm_backend = gemm_backend
         self.use_fused_ops = use_fused_ops
+        self.overlap_comm = overlap_comm
         self._device = dist_ctx.device
 
         self.files = inspect_checkpoint(root, self.cfg.num_layers) if files is None else list(files)
@@ -728,6 +905,8 @@ class DistStreamingTransformer:
         if self._overlay is not None:
             self._overlay.close()
             self._overlay = None
+        if self.cache is not None:
+            self.cache.close()
         self.dist_ctx.clear_buffers()
 
     def release_cache(self) -> None:
@@ -767,6 +946,7 @@ class DistStreamingTransformer:
                         attn_backend=self.attn_backend,
                         gemm_backend=self.gemm_backend,
                         use_fused_ops=self.use_fused_ops,
+                        overlap_comm=self.overlap_comm,
                         layer_timings=self.last_timings,
                         overlay=self._overlay,
                     )
@@ -807,6 +987,7 @@ class DistStreamingTransformer:
                     attn_backend=self.attn_backend,
                     gemm_backend=self.gemm_backend,
                     use_fused_ops=self.use_fused_ops,
+                    overlap_comm=self.overlap_comm,
                     layer_timings=self.last_timings,
                     overlay=self._overlay,
                 )
@@ -955,6 +1136,7 @@ def dist_sample_rank(
     vram_reserve_gb: float = 4.5,
     moe_only_host: Optional[bool] = None,
     use_fused_ops: bool = True,
+    overlap_comm: bool = False,
     progress: Callable[[int, int], None] = lambda done, total: None,
     interrupt: Callable[[], None] = lambda: None,
     existing_model: Optional[DistStreamingTransformer] = None,
@@ -1014,6 +1196,7 @@ def dist_sample_rank(
         model.attn_backend = attn_backend
         model.gemm_backend = gemm_backend
         model.use_fused_ops = use_fused_ops
+        model.overlap_comm = overlap_comm
     else:
         model = DistStreamingTransformer(
             root=root,
@@ -1031,6 +1214,7 @@ def dist_sample_rank(
             attn_backend=attn_backend,
             gemm_backend=gemm_backend,
             use_fused_ops=use_fused_ops,
+            overlap_comm=overlap_comm,
             dense_overlay=dense_overlay,
         )
 

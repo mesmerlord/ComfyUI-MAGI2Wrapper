@@ -262,9 +262,24 @@ AUX = {
     "int8_tensorwise": ("weight_scale",),
     "convrot_w4a4": ("weight_scale",),
     "asym_w4a8_int8": ("weight_s_rel", "weight_s_channel", "weight_codebook"),
+    "swiglu_53_convrot": ("weight_scale", "weight_lut5", "weight_lut3"),
+    "lm5_bp_convrot": ("weight_hi", "weight_scale", "weight_lut5"),
     "nvfp4": ("weight_scale", "weight_scale_2"),
     "bf16": (),
 }
+
+
+def is_shared_part(fmt, part_idx, is_bank=True):
+    """Return True if tensor part `part_idx` is shared across all experts/rows (never sliced on dim 0)."""
+    if fmt == "asym_w4a8_int8" and part_idx == 3:
+        return True
+    if fmt == "swiglu_53_convrot" and part_idx in (2, 3):
+        return True
+    if fmt == "lm5_bp_convrot" and part_idx == 3:
+        return True
+    if fmt == "nvfp4" and part_idx == 2 and not is_bank:
+        return True
+    return False
 
 
 def unpack(fmt, data):
@@ -295,6 +310,18 @@ def unpack(fmt, data):
         v = torch.nn.functional.embedding(codes.int(), lut[:, None]).view(*relative.shape, 16)
         v.mul_(relative.float()[..., None]).round_().clamp_(-127, 127)
         return v.flatten(-2).mul_(channel[..., None]).bfloat16()
+    if fmt == "swiglu_53_convrot":
+        scales, lut5, lut3 = aux
+        g_i8 = lut5[(q & 31).long()]
+        u_i8 = lut3[(q >> 5).long()]
+        w_i8 = torch.cat((g_i8, u_i8), dim=-2)
+        return w_i8.float().mul_(scales.unsqueeze(-1)).bfloat16()
+    if fmt == "lm5_bp_convrot":
+        hi, scales, lut5 = aux
+        lo_n = torch.stack((q & 15, (q >> 4) & 15), dim=-1).flatten(-2)
+        hi_b = torch.stack([(hi >> b) & 1 for b in range(8)], dim=-1).flatten(-2)
+        w_i8 = lut5[(lo_n | (hi_b << 4)).long()]
+        return w_i8.float().mul_(scales.unsqueeze(-1)).bfloat16()
     raise ValueError(f"Unsupported MAGI-2 format {fmt}")
 
 
@@ -421,11 +448,17 @@ class Matrix:
             self.fmt = "bf16"
             names = [key]
         self.parts = [cache.get(handle, name) if cache else handle.get_tensor(name) for name in names]
-        packed = self.fmt in ("nvfp4", "convrot_w4a4", "asym_w4a8_int8")
-        expected = (*self.shape[:-1], self.shape[-1] // (2 if packed else 1))
+        if self.fmt == "swiglu_53_convrot":
+            expected = (*self.shape[:-2], self.shape[-2] // 2, self.shape[-1])
+        else:
+            packed = self.fmt in ("nvfp4", "convrot_w4a4", "asym_w4a8_int8", "lm5_bp_convrot")
+            expected = (*self.shape[:-1], self.shape[-1] // (2 if packed else 1))
         if tuple(self.parts[0].shape) != expected:
             raise ValueError(f"Incorrect shape in {key}: expected {expected}")
-        self.rotated = self.fmt in ("convrot_w4a4", "int8_tensorwise", "asym_w4a8_int8")
+        self.rotated = self.fmt in (
+            "convrot_w4a4", "int8_tensorwise", "asym_w4a8_int8",
+            "swiglu_53_convrot", "lm5_bp_convrot",
+        )
         self._file_parts = None
         if source is not None and self.bank and _LIBC_PREAD is not None:
             path = Path(source)
@@ -439,7 +472,7 @@ class Matrix:
                 specs = []
                 any_file = False
                 for i, (name, t) in enumerate(zip(names, self.parts)):
-                    shared = self.fmt == "asym_w4a8_int8" and i == 3
+                    shared = is_shared_part(self.fmt, i, self.bank)
                     if (name not in cached and isinstance(t, torch.Tensor)
                             and t.device.type == "cpu" and t.is_contiguous() and t.nbytes
                             and name in offsets):
@@ -472,8 +505,7 @@ class Matrix:
     def read(self, begin, end, pin=False):
         result = []
         for i, t in enumerate(self.parts):
-            shared = (self.fmt == "asym_w4a8_int8" and i == 3) or (
-                self.fmt == "nvfp4" and i == 2 and not self.bank)
+            shared = is_shared_part(self.fmt, i, self.bank)
             part = t if shared else t[begin:end]
             result.append(part.pin_memory() if pin and part.device.type == "cpu" else part)
         return result
@@ -692,9 +724,9 @@ def _shard_layout(path_str, size, mtime_ns):
             gate_w = (a, b)
         elif key.endswith((".W_down.weight", ".W_down")):
             down_w = (a, b)
-        elif ".W_gate_up." in key and not key.endswith((".comfy_quant", ".weight_codebook", ".weight_scale_2")):
+        elif ".W_gate_up." in key and not key.endswith((".comfy_quant", ".weight_codebook", ".weight_scale_2", ".weight_lut5", ".weight_lut3")):
             gate_aux.append((a, b))
-        elif ".W_down." in key and not key.endswith((".comfy_quant", ".weight_codebook", ".weight_scale_2")):
+        elif ".W_down." in key and not key.endswith((".comfy_quant", ".weight_codebook", ".weight_scale_2", ".weight_lut5", ".weight_lut3")):
             down_aux.append((a, b))
         elif ".mlp.merge_linear" in key or ".mlp.shared_" in key or ".mlp.modality_" in key:
             post_spans.append((a, b))

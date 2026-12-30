@@ -21,6 +21,7 @@ VARIANTS = {
     "int4": "MAGI-2-INT4-ConvRot",
     "nvfp4": "MAGI-2-NVFP4",
     "w4a8": "MAGI-2-W4A8-ConvRot",
+    "swiglu535": "MAGI-2-SwiGLU-535",
     "int8": "MAGI-2-INT8-ConvRot",
     "bf16": "MAGI-2",
 }
@@ -70,11 +71,19 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Report sizes from Hub metadata without downloading weights")
     args = parser.parse_args()
     if args.upgrade_dense_int8 is not None:
-        from backend.dense_overlay import OVERLAY_FILENAME, download_int8_dense_overlay, plan_remote_int8_dense_overlay
+        from backend.dense_overlay import (
+            OVERLAY_FILENAME,
+            download_int8_dense_overlay,
+            is_dense_protected,
+            plan_remote_int8_dense_overlay,
+        )
 
         target_dir = args.upgrade_dense_int8.resolve()
         if not (target_dir / "model.safetensors.index.json").is_file():
             raise SystemExit(f"Not a valid MAGI-2 model folder (missing model.safetensors.index.json): {target_dir}")
+        if is_dense_protected(target_dir):
+            print(f"{target_dir.name} already uses INT8/BF16 non-routed dense weights; no dense overlay needed.")
+            return
         dest_file = target_dir / OVERLAY_FILENAME
         if args.dry_run:
             _, ov_bytes = plan_remote_int8_dense_overlay()

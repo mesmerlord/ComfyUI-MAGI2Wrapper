@@ -13,6 +13,7 @@ Importing this module never initializes CUDA or imports optional sageattention.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -188,6 +189,31 @@ if triton is not None:
         out_ptrs = Out_ptr + offs_m[:, None].to(tl.int64) * stride_qs + pid_h * D + offs_d[None, :]
         tl.store(out_ptrs, out.to(Out_ptr.dtype.element_ty), mask=mask_m[:, None])
 
+    @triton.jit
+    def _apply_sink_lse_kernel(
+        Val_ptr,     # [S, Hq, D] bf16/fp16 (contiguous)
+        Lse_ptr,     # [Hq, S_lse] fp32 (contiguous)
+        Sink_ptr,    # [Hq] fp32
+        Out_ptr,     # [S, Hq, D] bf16/fp16 (contiguous)
+        S,
+        S_lse,
+        Hq: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """Fused MAGI-2 sink scaling: out[s, h, :] = val[s, h, :] * sigmoid(lse[h, s] - sink[h])."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        offs_d = tl.arange(0, D)
+        mask_s = offs_s < S
+        lse = tl.load(Lse_ptr + pid_h * S_lse + offs_s, mask=mask_s, other=0.0).to(tl.float32)
+        sink = tl.load(Sink_ptr + pid_h).to(tl.float32)
+        mass = tl.sigmoid(lse - sink)
+        ptrs = (offs_s[:, None] * Hq + pid_h) * D + offs_d[None, :]
+        v = tl.load(Val_ptr + ptrs, mask=mask_s[:, None], other=0.0).to(tl.float32)
+        tl.store(Out_ptr + ptrs, (v * mass[:, None]).to(Out_ptr.dtype.element_ty), mask=mask_s[:, None])
+
 
 def sage_sink_attention_triton(
     q: torch.Tensor,
@@ -318,7 +344,7 @@ def sage_sink_attention_cuda(
     if major < 8 or (major == 10 and minor >= 3):
         return None
 
-    rows, _, dim = q.shape
+    rows, hq, dim = q.shape
     if reuse_query and q.is_contiguous() and all(
         q.untyped_storage().data_ptr() != other.untyped_storage().data_ptr()
         for other in (k, v, sinks)
@@ -352,31 +378,36 @@ def sage_sink_attention_cuda(
                 smooth_k=smooth_k,
                 return_lse=True,
             )
-            if not (torch.isfinite(values).all() and torch.isfinite(lse).all()):
-                del values, lse
-                if pv_accum != "fp32":
-                    log.warning(
-                        "MAGI-2 sage_cuda_fp8 (%s) produced nonfinite output (valid=%d); retrying in fp32",
-                        pv_accum,
-                        valid,
-                    )
-                    values, lse = lib.sageattn_qk_int8_pv_fp8_cuda(
-                        qv, kv, vv,
-                        tensor_layout="NHD",
-                        is_causal=False,
-                        qk_quant_gran="per_thread",
-                        sm_scale=sm_scale,
-                        pv_accum_dtype="fp32",
-                        smooth_k=smooth_k,
-                        return_lse=True,
-                    )
-                if pv_accum == "fp32" or not (torch.isfinite(values).all() and torch.isfinite(lse).all()):
-                    log.warning(
-                        "MAGI-2 sage_cuda_fp8 (fp32) produced nonfinite output (valid=%d); falling back to fa2",
-                        valid,
-                    )
-                    del qv, kv, vv
-                    return fa2_sink_attention(q, k, v, sinks, valid, reuse_query=reuse_query)
+            # Zero-sync FP32 SageFP8: skip blocking CPU-GPU isfinite syncs when pv_accum == "fp32"
+            # unless explicitly requested via MAGI2_SAGE_CHECK_FP32=1 (avoids 40 blocking host syncs
+            # + ~1 GiB temp allocs per step on 720p while keeping 2-tier nonfinite retry on fp32+fp16).
+            check_fp32 = os.environ.get("MAGI2_SAGE_CHECK_FP32", "0") == "1"
+            if pv_accum != "fp32" or check_fp32:
+                if not (torch.isfinite(values).all() and torch.isfinite(lse).all()):
+                    del values, lse
+                    if pv_accum != "fp32":
+                        log.warning(
+                            "MAGI-2 sage_cuda_fp8 (%s) produced nonfinite output (valid=%d); retrying in fp32",
+                            pv_accum,
+                            valid,
+                        )
+                        values, lse = lib.sageattn_qk_int8_pv_fp8_cuda(
+                            qv, kv, vv,
+                            tensor_layout="NHD",
+                            is_causal=False,
+                            qk_quant_gran="per_thread",
+                            sm_scale=sm_scale,
+                            pv_accum_dtype="fp32",
+                            smooth_k=smooth_k,
+                            return_lse=True,
+                        )
+                    if pv_accum == "fp32" or not (torch.isfinite(values).all() and torch.isfinite(lse).all()):
+                        log.warning(
+                            "MAGI-2 sage_cuda_fp8 (fp32) produced nonfinite output (valid=%d); falling back to fa2",
+                            valid,
+                        )
+                        del qv, kv, vv
+                        return fa2_sink_attention(q, k, v, sinks, valid, reuse_query=reuse_query)
         elif pv_dtype != "fp8" and hasattr(lib, "sageattn_qk_int8_pv_fp16_cuda"):
             accum = "fp16" if pv_dtype == "fp16_pure" else "fp16+fp32"
             values, lse = lib.sageattn_qk_int8_pv_fp16_cuda(
@@ -399,9 +430,27 @@ def sage_sink_attention_cuda(
         log.warning("MAGI-2 sageattention CUDA (%s) failed on %s (%s), falling back", pv_dtype, q.device, exc)
         return None
 
-    norm = lse[0, :, :valid].transpose(0, 1).float()
+    val0 = values[0]
+    lse0 = lse[0]
+    if (
+        triton is not None
+        and val0.is_cuda
+        and not torch.version.hip
+        and val0.is_contiguous()
+        and out[:valid].is_contiguous()
+        and lse0.is_contiguous()
+        and dim in (64, 128, 256)
+    ):
+        BLOCK_S = 64
+        with torch.cuda.device(q.device):
+            _apply_sink_lse_kernel[((valid + BLOCK_S - 1) // BLOCK_S, hq)](
+                val0, lse0, sinks_f.contiguous(), out[:valid],
+                valid, lse0.shape[1], Hq=hq, D=dim, BLOCK_S=BLOCK_S, num_warps=4,
+            )
+        return out
+    norm = lse0[:, :valid].transpose(0, 1).float()
     mass = torch.sigmoid(norm - sinks_f[None, :])
-    torch.mul(values[0], mass[..., None], out=out[:valid])
+    torch.mul(val0, mass[..., None], out=out[:valid])
     return out
 
 

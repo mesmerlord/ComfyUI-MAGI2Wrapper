@@ -33,6 +33,7 @@ from .weights import (
     readahead_workers,
     _cuda_headroom,
     inspect_checkpoint,
+    is_shared_part,
     rotate,
     uncached_file_ranges,
     unpack,
@@ -167,7 +168,7 @@ def _experts(moe, x, options, interrupt, staging=None):
 def _slice_bank(fmt, parts, lo, hi):
     if lo == 0 and hi == parts[0].shape[0]:
         return parts
-    return [t if (fmt == "asym_w4a8_int8" and i == 3) else t[lo:hi] for i, t in enumerate(parts)]
+    return [t if is_shared_part(fmt, i, True) else t[lo:hi] for i, t in enumerate(parts)]
 
 
 def _expert_chunks(lengths, limit):

@@ -33,6 +33,8 @@ _FORMAT_LABELS = {
     "int8_tensorwise": "INT8-ConvRot",
     "convrot_w4a4": "INT4-ConvRot",
     "asym_w4a8_int8": "W4A8-ConvRot",
+    "swiglu_53_convrot": "SwiGLU-535",
+    "lm5_bp_convrot": "SwiGLU-535",
     "bf16": "BF16",
 }
 
@@ -281,7 +283,9 @@ def _select_kernels(
 
     if gemm_req != "auto":
         gemm = gemm_req
-    elif major >= 8 and triton_ok and ckpt_format in ("nvfp4", "int8_tensorwise", "asym_w4a8_int8"):
+    elif major >= 8 and triton_ok and ckpt_format in (
+        "nvfp4", "int8_tensorwise", "asym_w4a8_int8", "swiglu_53_convrot", "lm5_bp_convrot",
+    ):
         gemm = "int8_w8a8"
     elif major >= 8 and triton_ok:
         gemm = "triton_v2"
@@ -502,8 +506,8 @@ def plan_parallel(
         advice = ""
         if ckpt_format in ("int8_tensorwise", "bf16") and effective_usable >= 240.0:
             advice = (
-                " Tip: Switching to MAGI-2-NVFP4 (~253.6 GiB) or MAGI-2-INT4-ConvRot (~228 GiB) "
-                "will fit completely in memory with zero SSD streaming after step 1."
+                " Tip: Switching to MAGI-2-SwiGLU-535 (~256.8 GiB), MAGI-2-NVFP4 (~253.6 GiB) or "
+                "MAGI-2-INT4-ConvRot (~228 GiB) will fit completely in memory with zero SSD streaming after step 1."
             )
         else:
             advice = (

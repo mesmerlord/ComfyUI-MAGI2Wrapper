@@ -158,6 +158,7 @@ from backend import (
     parallel_plan,
     parallel_runner,
     sharded_weights,
+    swiglu535,
 )
 
 assert not orig_init(), "CUDA was initialized during module import!"

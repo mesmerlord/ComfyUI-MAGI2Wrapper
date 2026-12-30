@@ -46,6 +46,7 @@ PROTECT_MODES = ("auto", "download", "off")
 _ESTIMATED_OVERLAY_BYTES = 18_120_000_000
 _STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 _RANGE_GAP_MERGE_BYTES = 2 * 1024 * 1024
+_FOURBIT_FORMATS = ("nvfp4", "convrot_w4a4", "asym_w4a8_int8")
 
 _logged_tip_roots: set[str] = set()
 
@@ -64,11 +65,14 @@ def _quant_base_of_key(key: str) -> Optional[str]:
     for suffix in (
         ".comfy_quant",
         ".weight",
+        ".weight_hi",
         ".weight_scale",
         ".weight_scale_2",
         ".weight_s_rel",
         ".weight_s_channel",
         ".weight_codebook",
+        ".weight_lut5",
+        ".weight_lut3",
     ):
         if key.endswith(suffix):
             return key[: -len(suffix)]
@@ -227,6 +231,82 @@ def _is_complete_int8_dir(folder: Path, layers: int = 40) -> bool:
         return False
 
 
+def _shards_have_protected_dense(shard_files: list[Path]) -> Optional[bool]:
+    """Inspect shard headers to check whether non-routed dense tensors are already INT8 or BF16.
+
+    Returns True if verified already protected, False if any 4-bit non-routed dense tensor is found,
+    or None if no layer shards could be inspected.
+    """
+    candidates = list(shard_files[1:]) if len(shard_files) > 1 else list(shard_files)
+    if not candidates:
+        return None
+    probe = (
+        [candidates[i] for i in dict.fromkeys((0, 1, 2, len(candidates) - 1)) if i < len(candidates)]
+        if len(candidates) > 4
+        else candidates
+    )
+    saw_dense_quant = False
+    saw_bf16_dense = False
+    for path in probe:
+        try:
+            with safe_open(path, framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                for k in keys:
+                    if not k.endswith(".comfy_quant"):
+                        continue
+                    base = k[: -len(".comfy_quant")]
+                    if not is_non_routed_quant_base(base):
+                        continue
+                    saw_dense_quant = True
+                    cfg = json.loads(bytes(f.get_tensor(k).tolist()))
+                    if cfg.get("format") in _FOURBIT_FORMATS:
+                        return False
+                if not saw_dense_quant:
+                    for k in keys:
+                        if k.endswith(".weight") and is_non_routed_quant_base(k[:-7]):
+                            sl = f.get_slice(k)
+                            if sl.get_dtype() == "BF16" and len(sl.get_shape()) == 2:
+                                saw_bf16_dense = True
+                                break
+        except (OSError, ValueError, KeyError):
+            continue
+    if saw_dense_quant or saw_bf16_dense:
+        return True
+    return None
+
+
+def is_dense_protected(
+    root: Path,
+    *,
+    files: Optional[list[Path]] = None,
+    layers: int = 40,
+    fmt: Optional[str] = None,
+) -> bool:
+    """Return True if non-routed dense tensors in `root` are already INT8 or BF16 (no overlay needed)."""
+    if fmt is None:
+        try:
+            fmt = _detect_dir_format(root, files=files, layers=layers)
+        except Exception:
+            fmt = ""
+    if fmt in ("int8_tensorwise", "bf16"):
+        return True
+    shard_files: Optional[list[Path]] = None
+    if files is not None:
+        shard_files = list(files)
+    else:
+        try:
+            from .weights import inspect_checkpoint
+
+            shard_files = inspect_checkpoint(root, layers)
+        except Exception:
+            shard_files = None
+    if shard_files:
+        inspected = _shards_have_protected_dense(shard_files)
+        if inspected is not None:
+            return inspected
+    return fmt in ("swiglu_53_convrot", "lm5_bp_convrot")
+
+
 def find_existing_overlay(
     root: Path,
     search_roots: Iterable[Path] = (),
@@ -236,12 +316,8 @@ def find_existing_overlay(
 ) -> Optional[Path]:
     """Find an already-installed INT8 dense overlay (sidecar file or sibling INT8 folder)."""
     root = Path(root).resolve()
-    try:
-        fmt = _detect_dir_format(root, files=files, layers=layers)
-        if fmt in ("int8_tensorwise", "bf16"):
-            return None
-    except Exception:
-        pass
+    if is_dense_protected(root, files=files, layers=layers):
+        return None
 
     sidecar = root / OVERLAY_FILENAME
     if _validate_overlay_file(sidecar):
@@ -560,7 +636,7 @@ def resolve_dense_overlay(
         fmt = _detect_dir_format(root, files=files)
     except Exception:
         fmt = ""
-    if fmt in ("int8_tensorwise", "bf16"):
+    if is_dense_protected(root, files=files, fmt=fmt):
         return None
 
     existing = find_existing_overlay(root, search_roots, files=files)
