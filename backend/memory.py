@@ -3,10 +3,11 @@ from dataclasses import replace
 import logging
 import math
 
-from .weights import Swap, _GIB, _available_ram, _canonical_device, _cuda_headroom
+from .weights import Swap, _GIB, _available_ram, _canonical_device, _cuda_headroom, _unified_memory
 
 log = logging.getLogger(__name__)
 
+_UNIFIED_RESERVE_GIB = 12  # Staging buffers, the OS and other processes.
 _STEP_GIB = 0.125  # 128 MiB: exact binary fraction, bounds rounding loss without float drift.
 
 
@@ -67,6 +68,10 @@ def plan_clip(options, tokens, device, session=None):
     cpu, gpu = session.retained_gib(target) if session else (0, 0)
     ram_gib = _available_ram() / _GIB + cpu
     vram_gib = _cuda_headroom(target) / _GIB + gpu if target.type == "cuda" else 0
+    if _unified_memory(target):
+        # RAM and VRAM are one pool. Budget it once, all of it as GPU cache.
+        options = replace(options, ram_cache_gb=0)
+        vram_gib = max(0, vram_gib - _UNIFIED_RESERVE_GIB)
     safe = fit_limits(options, tokens, ram_gib, vram_gib, retain=session is not None)
     if session is not None and cpu + gpu > 0:
         # Keep a warm session through small increases in available memory.

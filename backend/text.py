@@ -21,6 +21,8 @@ import logging
 import math
 from pathlib import Path
 
+from .weights import to_device
+
 RULES = (
     "以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
     "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
@@ -354,7 +356,7 @@ def _load_vision_model(vision_dir, full_config, device):
                 scale = read(full_key + "_scale_inv")
                 state[key] = decode_fp8(tensor, scale, full_key, device)
             elif tensor.dtype in (torch.float32, torch.bfloat16, torch.float16):
-                state[key] = tensor.to(device=device, dtype=torch.bfloat16)
+                state[key] = to_device(tensor, device, dtype=torch.bfloat16)
             else:
                 raise ValueError(f"Unsupported Qwen3.5 vision tensor dtype {tensor.dtype} for {full_key}")
 
@@ -451,7 +453,7 @@ class _Weights:
         for file, keys in by_file.items():
             with safe_open(file, framework="pt", device="cpu") as f:
                 for key in keys:
-                    state[key] = f.get_tensor(prefix + key).to(device=device, dtype=torch.bfloat16)
+                    state[key] = to_device(f.get_tensor(prefix + key), device, dtype=torch.bfloat16)
         module.load_state_dict(state, strict=True, assign=True)
 
 

@@ -27,6 +27,8 @@ _WARM_LOOKAHEAD_CHUNKS = 4
 _MIN_WARM_BYTES = 64 * 1024**2
 _WARM_RESERVE_BYTES = 2 * _GIB
 _EVICT_RESERVE_BYTES = 4 * _GIB
+_DIRECT_BLOCK = 4096
+_BANK_BYTES = 128 * 1024**2  # Expert banks are larger than this, dense weights smaller.
 _PROGRESSIVE_EVICT_BYTES = 512 * 1024**2
 
 
@@ -155,6 +157,21 @@ def _pread_exact(fd, dst_ptr, nbytes, offset):
             raise OSError(ctypes.get_errno() or errno.EIO, "Short or failed pread")
 
 
+def _pread_direct(fd, dst_ptr, nbytes, offset):
+    """O_DIRECT read of at least `nbytes`. `dst_ptr` and `offset` are block
+    aligned and the buffer has room for the last block to be read whole."""
+    want = -(-nbytes // _DIRECT_BLOCK) * _DIRECT_BLOCK
+    done = 0
+    while done < nbytes:
+        r = _LIBC_PREAD(fd, dst_ptr + done, want - done, offset + done)
+        if r > 0:
+            done += r
+        elif r < 0 and ctypes.get_errno() == errno.EINTR:
+            continue
+        else:
+            raise OSError(ctypes.get_errno() or errno.EIO, "Short or failed direct pread")
+
+
 def readahead_workers(device, cache):
     """Choose sequential read streams from effective CPU cores and available memory."""
     cores = _effective_cpu_count()
@@ -188,12 +205,37 @@ def _canonical_device(device):
     return target
 
 
+def _unified_memory(device):
+    """True where the GPU allocates from system RAM (DGX Spark)."""
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    index = torch.cuda.current_device() if device.index is None else device.index
+    return index < torch.cuda.device_count() and bool(
+        getattr(torch.cuda.get_device_properties(index), "is_integrated", False))
+
+
+def to_device(tensor, device, **kwargs):
+    """Copy to `device`, on DGX Spark by way of ordinary memory.
+
+    There CUDA reads a safetensors memory map at 0.16 GB/s, page cache hot or
+    not, and an anonymous copy of the same tensor at 6 GB/s or more.
+    """
+    if tensor.device.type == "cpu" and _unified_memory(device):
+        tensor = tensor.clone()
+    return tensor.to(device, **kwargs)
+
+
 def _cuda_headroom(device):
     """Usable free CUDA bytes respecting any active per-process allocator cap."""
     device = torch.device(device)
     if device.type != "cuda":
         return 0
     free, total = torch.cuda.mem_get_info(device)
+    if _unified_memory(device):
+        # CUDA reports MemFree here, so the page cache our own streaming fills
+        # looks used. The kernel gives it back to a CUDA allocation.
+        free = max(free, _available_ram())
     fraction = getattr(torch.cuda, "get_per_process_memory_fraction", lambda d: 1.0)(device)
     headroom = min(free + torch.cuda.memory_reserved(device), total * fraction)
     return int(max(0, headroom - torch.cuda.memory_allocated(device)))
@@ -344,6 +386,20 @@ class HostCache:
         self.tensors = {}
         self.frozen = False
         self.ram_used = self.vram_used = 0
+        self.dense_reserved = 0
+
+    def reserve_dense(self, files):
+        """Keep VRAM for every layer's dense weights ahead of the expert banks.
+
+        A bank streams once per step with direct reads. The dense weights, 3% of
+        the model, are read again for every token chunk.
+        """
+        self.dense_reserved = 0
+        for path in files:
+            st = Path(path).stat()
+            for key, (a, b) in (_tensor_offsets(str(path), st.st_size, st.st_mtime_ns) or {}).items():
+                if key not in self.tensors and _MIN_CACHE_BYTES <= b - a < _BANK_BYTES:
+                    self.dense_reserved += b - a
 
     def limits_gib(self):
         """Effective startup budgets. Host headroom is also checked on every insertion."""
@@ -360,9 +416,12 @@ class HostCache:
         value = handle.get_tensor(key)
         if self.frozen or value.nbytes < _MIN_CACHE_BYTES:
             return value
-        if value.nbytes <= self.vram_remaining:
+        bank = value.nbytes >= _BANK_BYTES
+        if value.nbytes <= self.vram_remaining - (self.dense_reserved if bank else 0):
             try:
-                self.tensors[key] = value.to(self.device)
+                self.tensors[key] = to_device(value, self.device)
+                if not bank:
+                    self.dense_reserved = max(0, self.dense_reserved - value.nbytes)
                 self.vram_remaining -= value.nbytes
                 self.vram_used += value.nbytes
                 return self.tensors[key]
@@ -519,12 +578,12 @@ class Matrix:
         k = self.shape[-1]
         rows = max(128, (16 * 1024**2 // k // 128) * 128)
         if end - start <= rows:
-            data = [v.to(device) for v in self.read(start, end)]
+            data = [to_device(v, device) for v in self.read(start, end)]
             return unpack(self.fmt, data)
         out = torch.empty((end - start, k), device=device, dtype=torch.bfloat16)
         for pos in range(start, end, rows):
             stop = min(end, pos + rows)
-            data = [v.to(device) for v in self.read(pos, stop)]
+            data = [to_device(v, device) for v in self.read(pos, stop)]
             out[pos-start:stop-start].copy_(unpack(self.fmt, data))
         return out
 
@@ -1108,6 +1167,11 @@ class PinnedStaging:
     def __init__(self):
         self._slabs = [None, None]
         self._events = [None, None]
+        # Device buffers reused the same way, on DGX Spark only. cudaMallocAsync
+        # never reuses a buffer that was allocated on the copy stream and freed on
+        # the compute stream, and there its pool grows until system RAM runs out.
+        self._gpu_slabs = [None, None]
+        self._gpu_events = [None, None]
         self._next = 0
         self._pageable = False
         self._pool = None
@@ -1130,10 +1194,34 @@ class PinnedStaging:
         for ev in self._events:
             if ev is not None:
                 ev.synchronize()
+        for ev in self._gpu_events:
+            if ev is not None:
+                ev.synchronize()
         self._slabs = [None, None]
         self._events = [None, None]
+        self._gpu_slabs = [None, None]
+        self._gpu_events = [None, None]
 
-    def stage_to(self, groups, device, stream, *, file_specs=None, fds=None):
+    def _gpu_slab(self, slot, nbytes, device, stream):
+        """The slot's device buffer, once the work that read it has run."""
+        ev, slab = self._gpu_events[slot], self._gpu_slabs[slot]
+        self._gpu_events[slot] = None
+        if slab is None or slab.numel() < nbytes:
+            if ev is not None:
+                ev.synchronize()
+            self._gpu_slabs[slot] = slab = None
+            slab = self._gpu_slabs[slot] = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        elif ev is not None:
+            stream.wait_event(ev)
+        return slab[:nbytes]
+
+    def consumed(self, ready, stream):
+        """Mark the end, on `stream`, of the work reading the batch `ready` announced."""
+        for slot, ev in enumerate(self._events):
+            if ev is ready and self._gpu_slabs[slot] is not None:
+                self._gpu_events[slot] = stream.record_event()
+
+    def stage_to(self, groups, device, stream, *, file_specs=None, fds=None, direct=False):
         slot = self._next & 1
         self._next += 1
         prev = self._events[slot]
@@ -1144,7 +1232,7 @@ class PinnedStaging:
         for group in groups:
             for t in group:
                 if t.device.type == "cpu" and t.nbytes:
-                    total = ((total + 255) & ~255) + t.nbytes
+                    total = ((total + 255) & ~255) + t.nbytes + (3 * _DIRECT_BLOCK if direct else 0)
         slab = self._slabs[slot]
         if total and not self._pageable and (slab is None or slab.numel() < total):
             try:
@@ -1175,7 +1263,29 @@ class PinnedStaging:
                     nb = t.nbytes
                     spec = gspecs[ti] if gspecs is not None else None
                     fd = fds.get(spec[0]) if (spec is not None and fds is not None) else None
-                    if fd is not None and _LIBC_PREAD is not None and spec[2] == nb:
+                    lead = spec[1] % _DIRECT_BLOCK if spec is not None else 0
+                    if (direct and fd is not None and spec[2] == nb and nb >= 65536
+                            and lead % t.element_size() == 0):
+                        # Read whole blocks into a block-aligned window. The
+                        # tensor starts `lead` bytes into it.
+                        window = -(-(slab_ptr + offset) // _DIRECT_BLOCK) * _DIRECT_BLOCK
+                        file_off, need = spec[1] - lead, lead + nb
+                        offset = window - slab_ptr + lead
+                        ch = max(1024**2, -(-need // nw // _DIRECT_BLOCK) * _DIRECT_BLOCK)
+                        for o in range(0, need, ch):
+                            args = fd, window + o, min(ch, need - o), file_off + o
+                            if copy_pool is not None:
+                                futs.append((copy_pool.submit(_pread_direct, *args), offset, t))
+                            else:
+                                try:
+                                    _pread_direct(*args)
+                                except OSError:
+                                    fallback_copies.append((offset, t))
+                                    break
+                        gplan.append((True, offset, nb, t.dtype, t.shape, None))
+                        offset = window - slab_ptr + -(-need // _DIRECT_BLOCK) * _DIRECT_BLOCK
+                        continue
+                    if fd is not None and not direct and _LIBC_PREAD is not None and spec[2] == nb:
                         file_off = spec[1]
                         if copy_pool is not None and nb >= _PARALLEL_COPY_MIN_BYTES:
                             ch = ((nb + nw - 1) // nw + 4095) & ~4095
@@ -1225,7 +1335,11 @@ class PinnedStaging:
         for off, t in fallback_copies:
             slab[off:off + t.nbytes].view(t.dtype).view(t.shape).copy_(t)
         with torch.cuda.device(device), torch.cuda.stream(stream):
-            gpu_slab = slab[:offset].to(device, non_blocking=True) if offset else None
+            if direct and offset:
+                gpu_slab = self._gpu_slab(slot, offset, device, stream)
+                gpu_slab.copy_(slab[:offset], non_blocking=True)
+            else:
+                gpu_slab = slab[:offset].to(device, non_blocking=True) if offset else None
             out = tuple(
                 [
                     gpu_slab[off:off + nb].view(dtype).view(shape) if staged
@@ -1266,6 +1380,9 @@ class BankReader:
         self.pool = None
         self._pending = None
         self._fds = {}
+        # On DGX Spark the page cache and the GPU share one memory, and
+        # buffered reads run at a fifth of the drive's speed.
+        self._direct = hasattr(os, "O_DIRECT") and _unified_memory(self.device)
         self._on_consumed = on_consumed
         self._evict_pending = {}  # path_str -> [list_of_(a,b), total_bytes]
 
@@ -1280,7 +1397,8 @@ class BankReader:
                     for spec in (getattr(bank, "_file_parts", None) or ()):
                         if spec is not None and spec[0] not in self._fds:
                             try:
-                                self._fds[spec[0]] = os.open(spec[0], os.O_RDONLY)
+                                self._fds[spec[0]] = os.open(
+                                    spec[0], os.O_RDONLY | (os.O_DIRECT if self._direct else 0))
                             except OSError:
                                 pass
         return self
@@ -1332,7 +1450,7 @@ class BankReader:
         if self._fds:
             file_specs = (self.gate.read_file_specs(a, b), self.down.read_file_specs(a, b))
             res = self._staging.stage_to(groups, self.device, self.stream,
-                                         file_specs=file_specs, fds=self._fds)
+                                         file_specs=file_specs, fds=self._fds, direct=self._direct)
             if self._on_consumed is not None:
                 for specs in file_specs:
                     if not specs:
@@ -1370,7 +1488,10 @@ class BankReader:
                 for group in batch:
                     for t in group:
                         t.record_stream(consumer)
-                yield batch
-                del batch
+                try:
+                    yield batch
+                finally:
+                    del batch
+                    self._staging.consumed(ready, consumer)
         finally:
             self._drain_pending()

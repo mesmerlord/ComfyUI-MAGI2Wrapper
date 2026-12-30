@@ -10,6 +10,12 @@ from backend.weights import Swap, _GIB
 
 
 class PlanningTests(unittest.TestCase):
+    def setUp(self):
+        # These plan for mocked discrete cards, also when run on a DGX Spark.
+        discrete = patch("backend.memory._unified_memory", return_value=False)
+        discrete.start()
+        self.addCleanup(discrete.stop)
+
     def test_server_workflow_fits_capped_consumer_cards(self):
         big = Swap(128, 4096, True, True, 180, 76)
         for capacity in (5, 8, 12, 16, 24, 32, 48, 96):

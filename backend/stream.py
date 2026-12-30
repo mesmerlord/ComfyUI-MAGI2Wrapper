@@ -33,8 +33,10 @@ from .weights import (
     _GIB,
     _readahead_capacity,
     supports_readahead,
+    _unified_memory,
     readahead_workers,
     _cuda_headroom,
+    to_device,
     inspect_checkpoint,
     is_shared_part,
     rotate,
@@ -108,7 +110,7 @@ def _load(handle, module, prefix, device, cache=None, *, source=None):
         # Only used while preparing a step. Keep the 480 MiB text projection
         # on its CPU mapping across the 40 transformer layers.
         if not (isinstance(module, m.PreAdapter) and parent == "text_embedder"):
-            v = v.to(device)
+            v = to_device(v, device)
         if isinstance(param, torch.nn.Parameter):
             v = torch.nn.Parameter(v, requires_grad=False)
         setattr(obj, attr, v)
@@ -550,6 +552,8 @@ class StreamingTransformer:
             raise ValueError(f"Expected MAGI-2 adapters and {self.cfg.num_layers} layer shards")
         self.options, self.on_layer, self.interrupt = options, on_layer, interrupt
         self._device = torch.device(device)
+        if self.cache is not None and _unified_memory(device):
+            self.cache.reserve_dense(self.files[1:])
         self._staging = PinnedStaging() if (options.prefetch and self._device.type == "cuda") else None
         self._disk_plan = None
         with safe_open(self.files[0], framework="pt", device="cpu") as f:
@@ -565,7 +569,10 @@ class StreamingTransformer:
 
     def _run_layers(self, hidden, rope, ctx):
         layer_files = self.files[1:]
-        warm_enabled = self.options.prefetch and hidden.is_cuda and supports_readahead()
+        # DGX Spark stages with direct reads, which readahead can only slow down.
+        direct = hidden.is_cuda and _unified_memory(hidden.device)
+        warm_enabled = (self.options.prefetch and hidden.is_cuda and supports_readahead()
+                        and not direct)
         workers = readahead_workers(hidden.device, self.cache) if warm_enabled else 1
         if self._disk_plan is None:
             step_ranges = [uncached_file_ranges(f) for f in layer_files] if warm_enabled else [[] for _ in layer_files]
@@ -586,7 +593,7 @@ class StreamingTransformer:
                     # Avoid evicting an uncached tail if there is room for it.
                     fully_cached = (warm_enabled and not evict_uncached and self.cache is not None
                                     and not uncached_file_ranges(file, self.cache.tensors))
-                    warmer.finish_layer(file, evict=evict_uncached or fully_cached)
+                    warmer.finish_layer(file, evict=evict_uncached or fully_cached or direct)
                     self.on_layer()
             if self.cache:
                 self.cache.frozen = True
@@ -641,7 +648,7 @@ class StreamingTransformer:
                 # for all prompt chunks, then free it before the first block.
                 if text_projection is None:
                     emb = self.pre.text_embedder
-                    text_projection = emb.weight.to(x.device), emb.bias.to(x.device)
+                    text_projection = to_device(emb.weight, x.device), to_device(emb.bias, x.device)
                 hidden[sl] = F.linear(text[p:p+n].float(), *text_projection)
             else:
                 emb = self.pre.video_embedder if kind == m.VIDEO else self.pre.audio_embedder
