@@ -449,7 +449,12 @@ def fast_grouped_mm_int8_w8a8_prequant(
         return None
     try:
         m_rows = xq.shape[0]
-        if n <= 512:
+        cc_major = torch.cuda.get_device_capability(xq.device)[0]
+        if cc_major >= 12 and n % 128 == 0 and groups.bm >= 64:
+            # Blackwell sm_120 auto-tuned optimum: BM=128, BN=128, BK=64 (+25% MoE TFLOPS on RTX 5090/PRO 6000)
+            bm = 128
+            bn = 128
+        elif n <= 512:
             bm = 128 if groups.bm >= 64 else 64
             bn = 64
         else:

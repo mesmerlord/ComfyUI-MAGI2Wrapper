@@ -25,6 +25,7 @@ import weakref
 
 import torch
 
+from .dense_overlay import overlay_extra_bytes
 from .dist_parallel import DistContext
 from .dist_stream import dist_sample_rank
 from .parallel_plan import ParallelConfig, ParallelPlan, notify_user, plan_parallel
@@ -243,6 +244,7 @@ class ParallelWorkerPool:
         first_frame: Optional[torch.Tensor] = None,
         arch_cfg=None,
         keep_cache: bool = False,
+        dense_overlay: Optional[Path] = None,
         progress: Callable[[int, int], None] = lambda done, total: None,
         interrupt: Callable[[], None] = lambda: None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict]:
@@ -285,6 +287,7 @@ class ParallelWorkerPool:
                 "moe_only_host": bool(plan.moe_only_host),
                 "use_fused_ops": bool(plan.use_fused_ops),
                 "keep_cache": bool(keep_cache),
+                "dense_overlay": str(dense_overlay) if dense_overlay is not None else None,
                 "arch_cfg_dict": arch_dict,
             }
             for r in range(self.world_size):
@@ -436,6 +439,7 @@ def run_parallel_sample(
     first_frame: Optional[torch.Tensor] = None,
     files: Optional[list[Path]] = None,
     session: Optional[ParallelSession] = None,
+    dense_overlay: Optional[Path] = None,
     progress: Callable[[int, int], None] = lambda done, total: None,
     interrupt: Callable[[], None] = lambda: None,
     plan_override: Optional[ParallelPlan] = None,
@@ -448,7 +452,7 @@ def run_parallel_sample(
     files = inspect_checkpoint(root) if files is None else list(files)
     t, a = lengths(seconds, fps)
     tokens = t * (height // 16) * (width // 16) + a + len(text)
-    ckpt_bytes = sum(f.stat().st_size for f in files)
+    ckpt_bytes = sum(f.stat().st_size for f in files) + overlay_extra_bytes(dense_overlay)
     ckpt_format = detect_checkpoint_format(files)
 
     ret_ram, ret_vram = session.retained_memory() if session is not None else (0.0, 0.0)
@@ -485,6 +489,7 @@ def run_parallel_sample(
                     plan=plan,
                     first_frame=first_frame,
                     keep_cache=True,
+                    dense_overlay=dense_overlay,
                     progress=progress,
                     interrupt=interrupt,
                 )
@@ -518,6 +523,7 @@ def run_parallel_sample(
                 plan=plan,
                 first_frame=first_frame,
                 keep_cache=False,
+                dense_overlay=dense_overlay,
                 progress=progress,
                 interrupt=interrupt,
             )
@@ -542,6 +548,7 @@ def run_parallel_sample(
             dist_ctx=dist_ctx,
             first_frame=first_frame,
             files=files,
+            dense_overlay=dense_overlay,
             attn_backend=plan.attn_backend,
             gemm_backend=plan.gemm_backend,
             quant_comm="none",
@@ -562,5 +569,6 @@ def run_parallel_sample(
     safe_swap = plan_clip(swap, tokens, device, single_sess)
     return legacy_sample(
         root, safe_swap, text, width, height, seconds, fps, steps, seed, device,
-        first_frame=first_frame, progress=progress, interrupt=interrupt, files=files, session=single_sess,
+        first_frame=first_frame, progress=progress, interrupt=interrupt,
+        files=files, session=single_sess, dense_overlay=dense_overlay,
     )

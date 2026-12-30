@@ -257,13 +257,20 @@ class MAGI2ModelLoader:
             "keep_cache": ("BOOLEAN", {"default": False,
                 "tooltip": "Retain the selected RAM and VRAM caches (or warm multi-GPU workers) between clips. Only for dedicated machines with spare memory. Clear ComfyUI’s node cache to release them."}),
             "parallel": ("MAGI2_PARALLEL",),
+            "protect_dense_int8": (["auto", "download", "off"], {
+                "default": "auto",
+                "tooltip": "Protect the 304 non-routed dense backbone tensors (3.76% of the model: attention QKV/O_proj, first/last layers, shared/modality MLPs) in INT8 on 4-bit checkpoints (W4A8/NVFP4/INT4) to prevent glowing-eye/specular artifacts without re-quantizing. 'auto' enables automatically if non_routed_int8.safetensors or a sibling MAGI-2-INT8-ConvRot folder is present; 'download' streams only the 18 GB INT8 dense overlay via HTTP Range once; 'off' uses raw 4-bit weights.",
+            }),
         }}
 
     @classmethod
-    def VALIDATE_INPUTS(cls, model=None):
+    def VALIDATE_INPUTS(cls, model=None, protect_dense_int8=None):
+        if protect_dense_int8 is not None and protect_dense_int8 not in ("auto", "download", "off"):
+            return "Choose 'auto', 'download', or 'off' for protect_dense_int8."
         return _check_paths(model=model)
 
-    def load(self, model, swap=None, keep_cache=False, parallel=None):
+    def load(self, model, swap=None, keep_cache=False, parallel=None, protect_dense_int8="auto"):
+        from .backend.dense_overlay import resolve_dense_overlay
         from .backend.weights import inspect_checkpoint
         from .backend.memory import requested_limits
 
@@ -272,16 +279,51 @@ class MAGI2ModelLoader:
             raise FileNotFoundError(f"Missing audio_latent_stats.safetensors in {root}")
         swap = swap or requested_limits()
         files = inspect_checkpoint(root)
+
+        progress_cb = None
+        interrupt_cb = lambda: None
+        if protect_dense_int8 == "download":
+            try:
+                from comfy import model_management as mm
+                from comfy.utils import ProgressBar
+
+                bar = ProgressBar(1000)
+
+                def _on_dl(done_b, total_b):
+                    if total_b > 0:
+                        bar.update_absolute(min(1000, int(done_b * 1000 // total_b)))
+
+                progress_cb = _on_dl
+                interrupt_cb = mm.throw_exception_if_processing_interrupted
+            except ImportError:
+                pass
+
+        dense_overlay = resolve_dense_overlay(
+            root,
+            protect_dense_int8,
+            files=files,
+            search_roots=_roots(),
+            progress=progress_cb,
+            interrupt=interrupt_cb,
+        )
+
         if parallel is None:
-            loaded = (root, swap, files)
+            session = None
             if keep_cache and (swap.ram_cache_gb or swap.vram_cache_gb):
                 from .backend.session import WeightSession
-                loaded += (WeightSession(),)
+                session = WeightSession()
+            if dense_overlay is not None:
+                return ((root, swap, files, session, None, dense_overlay),)
+            loaded = (root, swap, files)
+            if session is not None:
+                loaded += (session,)
             return (loaded,)
         session = None
         if keep_cache and (swap.ram_cache_gb or swap.vram_cache_gb):
             from .backend.parallel_runner import ParallelSession
             session = ParallelSession()
+        if dense_overlay is not None:
+            return ((root, swap, files, session, parallel, dense_overlay),)
         return ((root, swap, files, session, parallel),)
 
 
@@ -374,6 +416,7 @@ class MAGI2Sampler:
         root, swap, files = model[:3]
         session = model[3] if len(model) > 3 else None
         parallel = model[4] if len(model) > 4 else None
+        dense_overlay = model[5] if len(model) > 5 else None
         if fps not in (12.5, 25.0):
             raise ValueError("Choose 12.5 or 25 fps.")
         if first_frame is not None and tuple(first_frame.shape[-2:]) != (height // 16, width // 16):
@@ -387,7 +430,7 @@ class MAGI2Sampler:
             interrupt = _prepare_multi_gpu()
             video, audio = run_parallel_sample(
                 root, swap, parallel, text, width, height, seconds, fps, steps, seed,
-                first_frame=first_frame, files=files, session=session,
+                first_frame=first_frame, files=files, session=session, dense_overlay=dense_overlay,
                 progress=bar.update_absolute, interrupt=interrupt,
             )
             return ((video, audio, float(fps), root / "audio_latent_stats.safetensors"),)
@@ -397,7 +440,8 @@ class MAGI2Sampler:
         swap = plan_clip(swap, tokens, device, session)
         video, audio = sample(
             root, swap, text, width, height, seconds, fps, steps, seed, device,
-            first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt, files=files, session=session,
+            first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt,
+            files=files, session=session, dense_overlay=dense_overlay,
         )
         return ((video, audio, float(fps), root / "audio_latent_stats.safetensors"),)
 

@@ -339,16 +339,44 @@ def sage_sink_attention_cuda(
 
     try:
         if pv_dtype == "fp8" and arch >= 89 and hasattr(lib, "sageattn_qk_int8_pv_fp8_cuda"):
+            # On 720p sequences (>250k tokens), FP16 inner P@V accumulation can approach overflow on sm_120;
+            # default directly to FP32 P@V accumulation at 720p and keep automatic nonfinite retry for 480p.
+            pv_accum = "fp32" if valid > 250_000 else "fp32+fp16"
             values, lse = lib.sageattn_qk_int8_pv_fp8_cuda(
                 qv, kv, vv,
                 tensor_layout="NHD",
                 is_causal=False,
                 qk_quant_gran="per_thread",
                 sm_scale=sm_scale,
-                pv_accum_dtype="fp32+fp16",
+                pv_accum_dtype=pv_accum,
                 smooth_k=smooth_k,
                 return_lse=True,
             )
+            if not (torch.isfinite(values).all() and torch.isfinite(lse).all()):
+                del values, lse
+                if pv_accum != "fp32":
+                    log.warning(
+                        "MAGI-2 sage_cuda_fp8 (%s) produced nonfinite output (valid=%d); retrying in fp32",
+                        pv_accum,
+                        valid,
+                    )
+                    values, lse = lib.sageattn_qk_int8_pv_fp8_cuda(
+                        qv, kv, vv,
+                        tensor_layout="NHD",
+                        is_causal=False,
+                        qk_quant_gran="per_thread",
+                        sm_scale=sm_scale,
+                        pv_accum_dtype="fp32",
+                        smooth_k=smooth_k,
+                        return_lse=True,
+                    )
+                if pv_accum == "fp32" or not (torch.isfinite(values).all() and torch.isfinite(lse).all()):
+                    log.warning(
+                        "MAGI-2 sage_cuda_fp8 (fp32) produced nonfinite output (valid=%d); falling back to fa2",
+                        valid,
+                    )
+                    del qv, kv, vv
+                    return fa2_sink_attention(q, k, v, sinks, valid, reuse_query=reuse_query)
         elif pv_dtype != "fp8" and hasattr(lib, "sageattn_qk_int8_pv_fp16_cuda"):
             accum = "fp16" if pv_dtype == "fp16_pure" else "fp16+fp32"
             values, lse = lib.sageattn_qk_int8_pv_fp16_cuda(

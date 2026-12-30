@@ -18,6 +18,7 @@ import signal
 import sys
 import threading
 import traceback
+from typing import Optional
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -40,11 +41,13 @@ def _enable_parent_death_signal() -> None:
         pass
 
 
-def _file_signature(root: Path, files: list[Path]) -> tuple:
+def _file_signature(root: Path, files: list[Path], dense_overlay: Optional[Path] = None) -> tuple:
+    from backend.dense_overlay import overlay_identity
+
     def _id(p: Path):
         st = p.stat()
         return str(p), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
-    return (_id(root / "model.safetensors.index.json"), tuple(_id(f) for f in files))
+    return (_id(root / "model.safetensors.index.json"), tuple(_id(f) for f in files), overlay_identity(dense_overlay))
 
 
 def main() -> int:
@@ -153,6 +156,7 @@ def main() -> int:
             try:
                 root = Path(cmd["root"])
                 files = [Path(p) for p in cmd["files"]]
+                dense_overlay = Path(cmd["dense_overlay"]) if cmd.get("dense_overlay") else None
                 swap = Swap(**cmd["swap"])
                 inputs = torch.load(cmd["input_path"], map_location="cpu", weights_only=True)
                 text = inputs["text"]
@@ -166,7 +170,7 @@ def main() -> int:
                         d["mhc_config"] = MHCConfig(**d["mhc_config"])
                     cfg_override = ModelConfig(**d)
 
-                file_sig = _file_signature(root, files)
+                file_sig = _file_signature(root, files, dense_overlay)
                 reuse_model = None
                 if cached_model is not None and cached_key is not None:
                     prev_sig, prev_vram, prev_pin, prev_ram, prev_moe_only = cached_key
@@ -209,6 +213,7 @@ def main() -> int:
                     dist_ctx=dist_ctx,
                     first_frame=first_frame,
                     files=files,
+                    dense_overlay=dense_overlay,
                     cfg=cfg_override,
                     attn_backend=cmd["attn_backend"],
                     gemm_backend=cmd["gemm_backend"],

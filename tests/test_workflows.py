@@ -54,9 +54,11 @@ def widget_order(node):
     ports = {p["name"] for p in node["inputs"]}
     all_fields = {**fields["required"], **fields.get("optional", {})}
     order = [k for k, spec in all_fields.items() if k not in ports and _is_widget_spec(spec)]
-    # Historical exports predate the optional keep_cache widget.
-    if kind == "MAGI2ModelLoader" and "keep_cache" not in node["widgets_values_named"]:
-        order.remove("keep_cache")
+    # Historical exports predate optional MAGI2ModelLoader widgets.
+    if kind == "MAGI2ModelLoader":
+        for opt in ("keep_cache", "protect_dense_int8"):
+            if opt not in node["widgets_values_named"] and opt in order:
+                order.remove(opt)
     if "seed" in order:
         order.insert(order.index("seed") + 1, "control_after_generate")
     return order

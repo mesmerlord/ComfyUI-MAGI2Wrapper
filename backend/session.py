@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
+from .dense_overlay import overlay_identity
 from .stream import StreamingTransformer
 from .weights import _GIB, _canonical_device, _cuda_headroom, _host_headroom
 
@@ -41,7 +42,7 @@ class WeightSession:
         return key[0]
 
     @contextmanager
-    def open(self, root, swap, device, on_layer, interrupt, cfg, *, files):
+    def open(self, root, swap, device, on_layer, interrupt, cfg, *, files, dense_overlay=None):
         # A session has a single owner at a time, including on cancellation.
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("The MAGI-2 loader cache is in use by another sampler")
@@ -55,13 +56,16 @@ class WeightSession:
                 target,
                 _identity(Path(root) / "model.safetensors.index.json"),
                 tuple(map(_identity, files)),
+                overlay_identity(dense_overlay),
             )
             if packed is not None and (
                     key != prev_key or (packed[0].ram_used and not _host_headroom())
                     or (packed[0].vram_used and _cuda_headroom(target) < 8 * _GIB)):
                 _release_cache(packed[0])
                 packed = None
-            model = StreamingTransformer(root, swap, target, on_layer, interrupt, cfg, files=files)
+            model = StreamingTransformer(
+                root, swap, target, on_layer, interrupt, cfg, files=files, dense_overlay=dense_overlay
+            )
             completed = False
             try:
                 if packed is not None:

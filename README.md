@@ -137,8 +137,14 @@ Pick **one** transformer, keep its original filenames and select its folder in M
 | [INT4 ConvRot](https://huggingface.co/mesmertech/MAGI-2-INT4-ConvRot) | 244.85 GB | `--format int4` |
 | [NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4) | 272.25 GB | `--format nvfp4` |
 | [W4A8 ConvRot](https://huggingface.co/mesmertech/MAGI-2-W4A8-ConvRot) | 274.98 GB | `--format w4a8` |
+| W4A8 ConvRot + INT8 Dense Hybrid | 293.10 GB | `--format w4a8-hybrid` |
 | [INT8 ConvRot](https://huggingface.co/mesmertech/MAGI-2-INT8-ConvRot) | 485.84 GB | `--format int8` |
 | [Official BF16](https://huggingface.co/sand-ai/MAGI-2) | 965.09 GB | `--format bf16` |
+
+**Zero-requantization INT8 dense protection (`protect_dense_int8`).** All 4-bit checkpoints (`W4A8-ConvRot`, `NVFP4`, `INT4-ConvRot`) quantize both the 72 routed MoE expert banks (96.24% of parameters) and the 304 non-routed attention/dense/modulation tensors (3.76% = 18.12B parameters). Quantizing those 304 backbone tensors to 4-bit can occasionally cause specular/eye-glow artifacts under bright lighting. You can eliminate this **without re-quantizing or touching your 4-bit shards** by overlaying just the 304 non-routed tensors (`18.12 GB`) from `mesmertech/MAGI-2-INT8-ConvRot`:
+
+- **In ComfyUI:** **`MAGI-2 Load Model`** exposes `protect_dense_int8` (`auto` / `download` / `off`, default `auto`). In `auto`, it automatically activates if `<model_dir>/non_routed_int8.safetensors` is present **or** zero-copy reuses a sibling local `MAGI-2-INT8-ConvRot` folder in `models/magi2/`. Set it to `download` once to stream only the `18.12 GB` sidecar via HTTP Range requests (96.3% less bandwidth than the full INT8 checkpoint) into `<model_dir>/non_routed_int8.safetensors`.
+- **From CLI:** Use `python download.py --format w4a8-hybrid` for fresh installs, or upgrade any existing 4-bit folder (`W4A8`, `NVFP4`, `INT4`) in place with `python download.py --upgrade-dense-int8 /path/to/MAGI-2-W4A8-ConvRot`.
 
 For manual installation, use this layout under `ComfyUI/models/magi2/`.
 
@@ -212,10 +218,11 @@ Enable **`keep_cache`** on **`MAGI-2 Load Model`** on dedicated multi-GPU boxes 
 
 | GPU family | Recommended checkpoint | Why |
 | --- | --- | --- |
-| **RTX 50-series** (`sm_120`, e.g. RTX 5090 / 5080 / RTX PRO 6000 Blackwell) | **`NVFP4`** (`253.6 GiB`) | Half the memory and PCIe footprint of INT8-ConvRot. Defaults to our verified fused `NVFP4 → INT8 W8A8` Tensor Core path + FP8 SageAttention (when `sageattention` is installed). |
+| **RTX 50-series** (`sm_120`, e.g. RTX 5090 / 5080) | **`W4A8-ConvRot` + INT8 Dense Hybrid** (`--format w4a8-hybrid`, `~273 GiB`) | Best quality-to-speed at half the footprint of full INT8. Uses bit-exact Triton `W4A8 → INT8 W8A8` MoE compute (`sm_120` tuned tiles), FP8 SageAttention (auto `fp32` accum at 720p), and the `+18 GB` INT8 dense overlay to prevent 4-bit eye/specular artifacts. |
+| **RTX 50-series / Workstation** with **≥ 480 GiB** combined VRAM + RAM (e.g. RTX PRO 6000) | **`INT8-ConvRot`** (`452.5 GiB`) | Full 8-bit reference quality, zero-unpack native INT8 W8A8 Tensor Core compute, and FP8/FP4 SageAttention. |
 | **RTX 40-series** (`sm_89`, e.g. RTX 4090) with **≥ 480 GiB** combined VRAM + RAM | **`INT8-ConvRot`** (`452.5 GiB`) | Highest quality and zero-unpack native INT8 W8A8 Tensor Core compute + FP8 SageAttention. |
-| **RTX 40-series** (`sm_89`) with **256–400 GiB** combined VRAM + RAM | **`NVFP4`** (`253.6 GiB`) | Fits completely in memory with zero SSD reads after step 1 using fused `NVFP4 → INT8 W8A8`. |
-| **RTX 30-series / Ampere** (`sm_80` / `sm_86`, e.g. RTX 3090) | **`NVFP4`** or **`INT4-ConvRot`** | Automatically avoids FP8 attention (`sm_89+` only) and uses FP16 SageAttention / FlashAttention-2 + INT8 W8A8. |
+| **RTX 40-series** (`sm_89`) with **275–420 GiB** combined VRAM + RAM | **`W4A8-ConvRot` + INT8 Dense Hybrid** or **`NVFP4`** (`253.6–273 GiB`) | Fits completely in memory with zero SSD reads after step 1 using fused `W4A8/NVFP4 → INT8 W8A8`. Set `protect_dense_int8="download"` (or `auto` with sibling INT8) to protect the dense backbone on either format. |
+| **RTX 30-series / Ampere** (`sm_80` / `sm_86`, e.g. RTX 3090) | **`W4A8-ConvRot` + INT8 Dense** or **`NVFP4` / `INT4-ConvRot`** | Automatically avoids FP8 attention (`sm_89+` only) and uses FP16 SageAttention / FlashAttention-2 + INT8 W8A8. |
 
 ### Memory guidelines & automatic safety fallbacks
 

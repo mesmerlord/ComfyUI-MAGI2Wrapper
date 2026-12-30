@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from . import magi2 as m
+from .dense_overlay import DenseOverlay
 from .grouped import (
     can_use_int8_grouped_mm,
     can_use_triton_swiglu,
@@ -112,7 +113,7 @@ def _ffn(x, gate_up, down, sizes, options, add_to=None, *, rotated=False):
     result = torch.empty_like(x) if add_to is None else add_to
     g, p = gate_up.matrix, down.matrix
     need_rotate = g.rotated and not rotated
-    fuse_int8_rot = p.fmt == "int8_tensorwise" and p.rotated and options.fast_grouped_mm
+    fuse_int8_rot = p.rotated and options.fast_grouped_mm
     for i, (rows, dst) in enumerate(zip(x.split(sizes), result.split(sizes))):
         if not len(rows):
             continue
@@ -378,7 +379,7 @@ def _mlp(module, x, ctx, options, interrupt, staging=None):
     if isinstance(module, m.MLP):
         return _ffn(x, module.gate_up_proj, module.down_proj, ctx.sizes, options)
     pre_rotated = all(
-        p.matrix.fmt == "int8_tensorwise" and p.matrix.rotated
+        p.matrix.rotated
         for p in (module.split_linear, module.shared_gate_up_proj, module.modality_gate_up_proj)
     )
     if pre_rotated:
@@ -451,27 +452,33 @@ def _branch_inputs(branch, s, sizes, token_chunk):
 
 @torch.inference_mode()
 def run_layer(path, i, hidden, rope, ctx, cfg, options=Swap(), interrupt=lambda: None, cache=None,
-              *, staging=None):
+              *, staging=None, overlay=None):
     """Update a contiguous, modality-sorted hidden state in place."""
-    with safe_open(path, framework="pt", device="cpu") as f:
-        with torch.device("meta"):
-            layer = m.TransformerLayer(cfg, i)
-        _load(f, layer, f"block.layers.{i}.", hidden.device, cache, source=path)
-        s = hidden.view(len(hidden), layer.n, -1)
-        for is_attn, branch in ((True, layer.mhc_attn), (False, layer.mhc_mlp)):
-            interrupt()
-            post, res, x = _branch_inputs(branch, s, ctx.sizes, options.token_chunk)
-            out = (_attention(layer.attention, x, rope, ctx, options) if is_attn
-                   else _mlp(layer.mlp, x, ctx, options, interrupt, staging=staging))
-            del x
-            for sl, _, _ in chunks(ctx.sizes, options.token_chunk):
-                s[sl].copy_(branch.post(s[sl], out[sl], post[sl], res[sl]))
-            del out, res, post
+    with safe_open(path, framework="pt", device="cpu") as raw_f:
+        if overlay is not None:
+            cm = overlay.wrap_layer(raw_f, i)
+        else:
+            from contextlib import nullcontext
+            cm = nullcontext(raw_f)
+        with cm as f:
+            with torch.device("meta"):
+                layer = m.TransformerLayer(cfg, i)
+            _load(f, layer, f"block.layers.{i}.", hidden.device, cache, source=path)
+            s = hidden.view(len(hidden), layer.n, -1)
+            for is_attn, branch in ((True, layer.mhc_attn), (False, layer.mhc_mlp)):
+                interrupt()
+                post, res, x = _branch_inputs(branch, s, ctx.sizes, options.token_chunk)
+                out = (_attention(layer.attention, x, rope, ctx, options) if is_attn
+                       else _mlp(layer.mlp, x, ctx, options, interrupt, staging=staging))
+                del x
+                for sl, _, _ in chunks(ctx.sizes, options.token_chunk):
+                    s[sl].copy_(branch.post(s[sl], out[sl], post[sl], res[sl]))
+                del out, res, post
     return hidden
 
 
 class StreamingTransformer:
-    def __init__(self, root, options, device, on_layer, interrupt, cfg=None, *, files=None):
+    def __init__(self, root, options, device, on_layer, interrupt, cfg=None, *, files=None, dense_overlay=None):
         self.cfg = cfg or config().arch_config
         self.cache = (HostCache(options.ram_cache_gb, options.vram_cache_gb, device)
                       if options.ram_cache_gb or options.vram_cache_gb else None)
@@ -482,6 +489,7 @@ class StreamingTransformer:
         self.options, self.on_layer, self.interrupt = options, on_layer, interrupt
         self._device = torch.device(device)
         self._staging = PinnedStaging() if (options.prefetch and self._device.type == "cuda") else None
+        self._overlay = DenseOverlay(dense_overlay, self.cfg.num_layers) if dense_overlay is not None else None
         self._disk_plan = None
         with safe_open(self.files[0], framework="pt", device="cpu") as f:
             with torch.device("meta"):
@@ -493,6 +501,9 @@ class StreamingTransformer:
         if self._staging is not None:
             self._staging.clear()
             self._staging = None
+        if self._overlay is not None:
+            self._overlay.close()
+            self._overlay = None
 
     def _run_layers(self, hidden, rope, ctx):
         layer_files = self.files[1:]
@@ -511,7 +522,7 @@ class StreamingTransformer:
                     if i + 1 < len(layer_files) and step_ranges[i + 1]:
                         warmer.schedule(layer_files[i + 1], step_ranges[i + 1], current_bytes=step_bytes[i])
                     run_layer(file, i, hidden, rope, ctx, self.cfg, self.options, self.interrupt,
-                              self.cache, staging=self._staging)
+                              self.cache, staging=self._staging, overlay=self._overlay)
                     # Avoid evicting an uncached tail if there is room for it.
                     fully_cached = (warm_enabled and not evict_uncached and self.cache is not None
                                     and not uncached_file_ranges(file, self.cache.tensors))
@@ -543,7 +554,7 @@ class StreamingTransformer:
                     warmer.schedule(layer_files[u_next], self._disk_plan[u_next][0],
                                     current_bytes=self._disk_plan[i][1])
                 run_layer(file, i, hidden, rope, ctx, self.cfg, self.options, self.interrupt,
-                          self.cache, staging=self._staging)
+                          self.cache, staging=self._staging, overlay=self._overlay)
                 if is_disk:
                     warmer.finish_layer(file, evict=evict_uncached)
                     pos += 1

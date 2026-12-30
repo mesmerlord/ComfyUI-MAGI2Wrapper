@@ -6,6 +6,7 @@ Importing this module never initializes CUDA.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import logging
 import math
 import time
@@ -17,6 +18,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from . import magi2 as m
+from .dense_overlay import DenseOverlay
 from .data_proxy import (
     References,
     _coords,
@@ -45,6 +47,7 @@ from .grouped import (
 )
 from .magi2_config import ModelConfig
 from .nvfp4_int8 import unpack_nvfp4_to_int8
+from .w4a8_int8 import unpack_asym_w4a8_to_int8
 from .sampler import _noise, _storage_bytes, lengths
 from .sharded_weights import (
     LayerMoEPrefetcher,
@@ -157,7 +160,7 @@ def _ffn(
     result = torch.empty_like(x) if add_to is None else add_to
     g, p = gate_up.matrix, down.matrix
     need_rotate = g.rotated and not rotated
-    fuse_int8_rot = p.fmt == "int8_tensorwise" and p.rotated and options.fast_grouped_mm
+    fuse_int8_rot = p.rotated and options.fast_grouped_mm
     for i, (rows, dst) in enumerate(zip(x.split(sizes), result.split(sizes))):
         if not len(rows):
             continue
@@ -212,14 +215,16 @@ def _run_expert_batch_fast(
         and options.fast_grouped_mm
         and can_use_int8_grouped_mm(head.device, ds)
     )
-    fuse_rot = down.fmt == "int8_tensorwise" and down.rotated and options.fast_grouped_mm
+    fuse_rot = down.rotated and options.fast_grouped_mm
 
     for lo, hi, offset, count, sizes in _expert_chunks(lengths_batch, limit):
         gs_sub = _slice_bank(gate.fmt, gs, lo, hi)
         ds_sub = _slice_bank(down.fmt, ds, lo, hi)
         wg = wg_i8 = None
         if not fuse_gate:
-            if use_int8_w8a8 and gate.fmt == "nvfp4":
+            if use_int8_w8a8 and gate.fmt == "asym_w4a8_int8":
+                wg_i8 = unpack_asym_w4a8_to_int8(gs_sub)
+            elif use_int8_w8a8 and gate.fmt == "nvfp4":
                 wg_i8 = unpack_nvfp4_to_int8(gs_sub)
             if wg_i8 is None:
                 wg = unpack(gate.fmt, gs_sub)
@@ -273,9 +278,13 @@ def _run_expert_batch_fast(
                         args = preq[0].float().mul_(preq[1][:, None]).to(torch.bfloat16)
                     y = grouped_mm_int8(args, ds_sub[0], ds_sub[1], grp.counts, fast=True)
             else:
-                if use_int8_w8a8 and down.fmt == "nvfp4":
+                if use_int8_w8a8 and down.fmt in ("nvfp4", "asym_w4a8_int8"):
                     if wd_i8 is None:
-                        wd_i8 = unpack_nvfp4_to_int8(ds_sub)
+                        wd_i8 = (
+                            unpack_asym_w4a8_to_int8(ds_sub)
+                            if down.fmt == "asym_w4a8_int8"
+                            else unpack_nvfp4_to_int8(ds_sub)
+                        )
                     if wd_i8 is not None:
                         if preq is not None:
                             y = fast_grouped_mm_int8_w8a8_prequant(preq[0], preq[1], wd_i8[0], wd_i8[1], grp)
@@ -450,7 +459,7 @@ def _dist_mlp(
         return _ffn(x, module.gate_up_proj, module.down_proj, ctx.sizes, options, fp16_fast=fp16_fast)
 
     pre_rotated = all(
-        p.matrix.fmt == "int8_tensorwise" and p.matrix.rotated
+        p.matrix.rotated
         for p in (module.split_linear, module.shared_gate_up_proj, module.modality_gate_up_proj)
     )
     if pre_rotated:
@@ -585,58 +594,61 @@ def run_dist_layer(
     gemm_backend: str = "triton_v2",
     use_fused_ops: bool = True,
     layer_timings: Optional[dict] = None,
+    overlay: Optional[DenseOverlay] = None,
 ) -> torch.Tensor:
     """Execute one MAGI-2 transformer layer across world_size devices with SP + Ulysses + Head-EP."""
     t_start = time.perf_counter() if layer_timings is not None else 0.0
     fp16_fast = gemm_backend in ("fp16_fast", "triton_fp16")
-    with safe_open(path, framework="pt", device="cpu") as f:
-        with torch.device("meta"):
-            layer = m.TransformerLayer(cfg, i)
-        _load_sharded(f, layer, f"block.layers.{i}.", hidden_local.device, dist_ctx, cache, source=path)
+    with safe_open(path, framework="pt", device="cpu") as raw_f:
+        cm = overlay.wrap_layer(raw_f, i) if overlay is not None else nullcontext(raw_f)
+        with cm as f:
+            with torch.device("meta"):
+                layer = m.TransformerLayer(cfg, i)
+            _load_sharded(f, layer, f"block.layers.{i}.", hidden_local.device, dist_ctx, cache, source=path)
 
-        prefetcher = None
-        if isinstance(layer.mlp, m.MoELayer):
-            prefetcher = LayerMoEPrefetcher(
-                layer.mlp.moe_mlp.source_W_gate_up,
-                layer.mlp.moe_mlp.source_W_down,
-                hidden_local.device,
-                dist_ctx.copy_stream,
+            prefetcher = None
+            if isinstance(layer.mlp, m.MoELayer):
+                prefetcher = LayerMoEPrefetcher(
+                    layer.mlp.moe_mlp.source_W_gate_up,
+                    layer.mlp.moe_mlp.source_W_down,
+                    hidden_local.device,
+                    dist_ctx.copy_stream,
+                )
+
+            s = hidden_local.view(len(hidden_local), layer.n, -1)
+
+            interrupt()
+            t_a0 = time.perf_counter() if layer_timings is not None else 0.0
+            post, res, x = mhc_pre_fused(layer.mhc_attn, s, ctx_local.sizes, options.token_chunk, fast=use_fused_ops)
+            out = _dist_attention(
+                layer.attention, x, rope_local, ctx_local, dist_ctx, options,
+                attn_backend=attn_backend, fp16_fast=fp16_fast, prefetcher=prefetcher,
             )
+            del x
+            mhc_post_inplace(s, out, post, res, fast=use_fused_ops)
+            del out, res, post
+            if layer_timings is not None:
+                if hidden_local.is_cuda:
+                    torch.cuda.synchronize(hidden_local.device)
+                layer_timings["attn_s"] = layer_timings.get("attn_s", 0.0) + (time.perf_counter() - t_a0)
 
-        s = hidden_local.view(len(hidden_local), layer.n, -1)
-
-        interrupt()
-        t_a0 = time.perf_counter() if layer_timings is not None else 0.0
-        post, res, x = mhc_pre_fused(layer.mhc_attn, s, ctx_local.sizes, options.token_chunk, fast=use_fused_ops)
-        out = _dist_attention(
-            layer.attention, x, rope_local, ctx_local, dist_ctx, options,
-            attn_backend=attn_backend, fp16_fast=fp16_fast, prefetcher=prefetcher,
-        )
-        del x
-        mhc_post_inplace(s, out, post, res, fast=use_fused_ops)
-        del out, res, post
-        if layer_timings is not None:
-            if hidden_local.is_cuda:
-                torch.cuda.synchronize(hidden_local.device)
-            layer_timings["attn_s"] = layer_timings.get("attn_s", 0.0) + (time.perf_counter() - t_a0)
-
-        interrupt()
-        t_m0 = time.perf_counter() if layer_timings is not None else 0.0
-        post, res, x = mhc_pre_fused(layer.mhc_mlp, s, ctx_local.sizes, options.token_chunk, fast=use_fused_ops)
-        out = _dist_mlp(
-            layer.mlp, x, ctx_local, dist_ctx, options, interrupt,
-            staging=staging, prefetcher=prefetcher, gemm_backend=gemm_backend,
-        )
-        del x
-        mhc_post_inplace(s, out, post, res, fast=use_fused_ops)
-        del out, res, post
-        if prefetcher is not None:
-            prefetcher.release()
-        if layer_timings is not None:
-            if hidden_local.is_cuda:
-                torch.cuda.synchronize(hidden_local.device)
-            layer_timings["mlp_s"] = layer_timings.get("mlp_s", 0.0) + (time.perf_counter() - t_m0)
-            layer_timings["total_s"] = layer_timings.get("total_s", 0.0) + (time.perf_counter() - t_start)
+            interrupt()
+            t_m0 = time.perf_counter() if layer_timings is not None else 0.0
+            post, res, x = mhc_pre_fused(layer.mhc_mlp, s, ctx_local.sizes, options.token_chunk, fast=use_fused_ops)
+            out = _dist_mlp(
+                layer.mlp, x, ctx_local, dist_ctx, options, interrupt,
+                staging=staging, prefetcher=prefetcher, gemm_backend=gemm_backend,
+            )
+            del x
+            mhc_post_inplace(s, out, post, res, fast=use_fused_ops)
+            del out, res, post
+            if prefetcher is not None:
+                prefetcher.release()
+            if layer_timings is not None:
+                if hidden_local.is_cuda:
+                    torch.cuda.synchronize(hidden_local.device)
+                layer_timings["mlp_s"] = layer_timings.get("mlp_s", 0.0) + (time.perf_counter() - t_m0)
+                layer_timings["total_s"] = layer_timings.get("total_s", 0.0) + (time.perf_counter() - t_start)
 
     return hidden_local
 
@@ -662,6 +674,7 @@ class DistStreamingTransformer:
         attn_backend: str = "fa2",
         gemm_backend: str = "triton_v2",
         use_fused_ops: bool = True,
+        dense_overlay: Optional[Path] = None,
     ) -> None:
         self.cfg = cfg or load_magi2_config().arch_config
         self.dist_ctx = dist_ctx
@@ -698,6 +711,7 @@ class DistStreamingTransformer:
         )
 
         self._staging = PinnedStaging() if (options.prefetch and self._device.type == "cuda") else None
+        self._overlay = DenseOverlay(dense_overlay, self.cfg.num_layers) if dense_overlay is not None else None
         self._disk_plan = None
         self.last_timings: dict = {}
 
@@ -711,6 +725,9 @@ class DistStreamingTransformer:
         if self._staging is not None:
             self._staging.clear()
             self._staging = None
+        if self._overlay is not None:
+            self._overlay.close()
+            self._overlay = None
         self.dist_ctx.clear_buffers()
 
     def release_cache(self) -> None:
@@ -751,6 +768,7 @@ class DistStreamingTransformer:
                         gemm_backend=self.gemm_backend,
                         use_fused_ops=self.use_fused_ops,
                         layer_timings=self.last_timings,
+                        overlay=self._overlay,
                     )
                     warmer.finish_layer(file, evict=evict_uncached)
                     self.on_layer()
@@ -790,6 +808,7 @@ class DistStreamingTransformer:
                     gemm_backend=self.gemm_backend,
                     use_fused_ops=self.use_fused_ops,
                     layer_timings=self.last_timings,
+                    overlay=self._overlay,
                 )
                 if is_disk:
                     warmer.finish_layer(file, evict=evict_uncached)
@@ -925,6 +944,7 @@ def dist_sample_rank(
     *,
     first_frame: Optional[torch.Tensor] = None,
     files: Optional[list[Path]] = None,
+    dense_overlay: Optional[Path] = None,
     cfg=None,
     attn_backend: str = "fa2",
     gemm_backend: str = "triton_v2",
@@ -1011,6 +1031,7 @@ def dist_sample_rank(
             attn_backend=attn_backend,
             gemm_backend=gemm_backend,
             use_fused_ops=use_fused_ops,
+            dense_overlay=dense_overlay,
         )
 
     step_stats = []

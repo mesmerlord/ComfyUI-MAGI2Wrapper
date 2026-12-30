@@ -24,6 +24,7 @@ VARIANTS = {
     "int8": "MAGI-2-INT8-ConvRot",
     "bf16": "MAGI-2",
 }
+HYBRID_OVERLAY_FORMATS = {"w4a8-hybrid": "w4a8"}
 
 
 def components(args):
@@ -32,8 +33,9 @@ def components(args):
         yield QWEN_REPO, "qwen35-tokenizer", TOKENIZER_FILES, None
         return
     if not args.components_only and not args.text_only:
-        name = VARIANTS[args.format]
-        repo = ("sand-ai/" if args.format == "bf16" else "mesmertech/") + name
+        base_fmt = HYBRID_OVERLAY_FORMATS.get(args.format, args.format)
+        name = VARIANTS[base_fmt]
+        repo = ("sand-ai/" if base_fmt == "bf16" else "mesmertech/") + name
         yield repo, name, ["*.safetensors", "*.json", "LICENSE", "NOTICE", "README.md", "SHA256SUMS"], None
     text = args.text_encoder
     if text in GGUF:
@@ -53,19 +55,46 @@ def components(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--format", choices=VARIANTS, default="int4")
+    parser.add_argument("--format", choices=[*VARIANTS, *HYBRID_OVERLAY_FORMATS], default="int4")
     parser.add_argument("--i2v", action="store_true", help="Also download the Wan first-frame encoder")
     parser.add_argument("--models-dir", type=Path, default=Path(__file__).absolute().parents[2] / "models/magi2")
     parser.add_argument("--text-encoder", type=str.lower, choices=[*TEXT_REPOS, *GGUF, "skip"], default="bf16",
                         help="Qwen3.5-27B checkpoint. Use skip to keep a local installation.")
+    parser.add_argument("--upgrade-dense-int8", type=Path, default=None,
+                        help="Stream only the ~18 GB INT8 dense backbone overlay (non_routed_int8.safetensors) "
+                             "into an existing 4-bit model folder (W4A8/NVFP4/INT4) without re-quantizing.")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--components-only", action="store_true", help="Skip the transformer")
     scope.add_argument("--text-only", action="store_true", help="Only install the selected text encoder")
     scope.add_argument("--tokenizer-only", action="store_true", help="For a GGUF you already own")
     parser.add_argument("--dry-run", action="store_true", help="Report sizes from Hub metadata without downloading weights")
     args = parser.parse_args()
+    if args.upgrade_dense_int8 is not None:
+        from backend.dense_overlay import OVERLAY_FILENAME, download_int8_dense_overlay, plan_remote_int8_dense_overlay
+
+        target_dir = args.upgrade_dense_int8.resolve()
+        if not (target_dir / "model.safetensors.index.json").is_file():
+            raise SystemExit(f"Not a valid MAGI-2 model folder (missing model.safetensors.index.json): {target_dir}")
+        dest_file = target_dir / OVERLAY_FILENAME
+        if args.dry_run:
+            _, ov_bytes = plan_remote_int8_dense_overlay()
+            print(f"INT8 dense overlay -> {dest_file}  {ov_bytes / 1e9:,.2f} GB ({ov_bytes / 2**30:,.2f} GiB)")
+            print("No model files downloaded.")
+            return
+        last_pct = [-1]
+
+        def _prog(done_b, total_b):
+            pct = int(done_b * 100 // max(1, total_b))
+            if pct >= last_pct[0] + 5 or done_b == total_b:
+                last_pct[0] = pct
+                print(f"INT8 dense overlay: {pct:3d}% ({done_b / 1e9:,.2f} / {total_b / 1e9:,.2f} GB)", flush=True)
+
+        download_int8_dense_overlay(dest_file, progress=_prog)
+        print(f"Installed INT8 dense overlay at {dest_file}. Reload or refresh ComfyUI.")
+        return
     if args.text_only and args.text_encoder == "skip":
         parser.error("--text-only needs a text encoder")
+    want_hybrid_overlay = args.format in HYBRID_OVERLAY_FORMATS and not args.components_only and not args.text_only
     root = args.models_dir.resolve()
     total = existing = 0
     api = HfApi()
@@ -92,6 +121,16 @@ def main():
                 existing += length
         plan.append((repo, dest, patterns, rename, info.sha, size))
 
+    if want_hybrid_overlay:
+        from backend.dense_overlay import OVERLAY_FILENAME, _ESTIMATED_OVERLAY_BYTES, download_int8_dense_overlay
+
+        ov_dest = root / VARIANTS[HYBRID_OVERLAY_FORMATS[args.format]] / OVERLAY_FILENAME
+        ov_size = _ESTIMATED_OVERLAY_BYTES
+        total += ov_size
+        print(f"mesmertech/MAGI-2-INT8-ConvRot (dense overlay)  ~{ov_size/1e9:,.2f} GB")
+        if ov_dest.is_file() and ov_dest.stat().st_size > 1_000_000_000:
+            existing += ov_size
+
     missing = total - existing
     disk = next(p for p in (root, *root.parents) if p.is_dir())
     free = shutil.disk_usage(disk).free
@@ -110,6 +149,8 @@ def main():
                 Path(source).replace(target)
         else:
             snapshot_download(repo, revision=sha, local_dir=dest, allow_patterns=patterns)
+    if want_hybrid_overlay:
+        download_int8_dense_overlay(ov_dest)
     print(f"Installed under {root}. Refresh the model list in ComfyUI.")
 
 

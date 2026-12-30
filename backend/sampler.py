@@ -46,7 +46,8 @@ def _noise(shape, seed, stream, device):
 
 @torch.inference_mode()
 def sample(root, swap, text, width, height, seconds, fps, steps, seed, device,
-           first_frame=None, progress=lambda done, total: None, interrupt=lambda: None, *, files=None, session=None):
+           first_frame=None, progress=lambda done, total: None, interrupt=lambda: None, *,
+           files=None, session=None, dense_overlay=None):
     """Joint audio and video denoising with optional clean first-frame conditioning."""
     if width % 16 or height % 16 or min(width, height) < 32 or steps < 1:
         raise ValueError("Width and height must be multiples of 16, and steps must be positive")
@@ -77,8 +78,8 @@ def sample(root, swap, text, width, height, seconds, fps, steps, seed, device,
         progress(done, steps*layers)
 
     args = (root, swap, device, advance, interrupt, cfg.arch_config)
-    scope = (session.open(*args, files=files) if session is not None
-             else closing(StreamingTransformer(*args, files=files)))
+    scope = (session.open(*args, files=files, dense_overlay=dense_overlay) if session is not None
+             else closing(StreamingTransformer(*args, files=files, dense_overlay=dense_overlay)))
     with scope as model:
         log.info("MAGI-2 sampling %d tokens, %d video latents and %d audio latents", seq.valid, t, a)
         if model.cache and model.cache.frozen:

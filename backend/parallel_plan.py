@@ -281,7 +281,7 @@ def _select_kernels(
 
     if gemm_req != "auto":
         gemm = gemm_req
-    elif major >= 8 and triton_ok and ckpt_format in ("nvfp4", "int8_tensorwise"):
+    elif major >= 8 and triton_ok and ckpt_format in ("nvfp4", "int8_tensorwise", "asym_w4a8_int8"):
         gemm = "int8_w8a8"
     elif major >= 8 and triton_ok:
         gemm = "triton_v2"
