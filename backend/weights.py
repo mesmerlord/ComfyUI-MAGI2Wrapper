@@ -21,6 +21,13 @@ import torch
 from safetensors import safe_open
 
 from .unpack import fast_unpack
+from .winread import (
+    ENABLED as _WIN_READ_ENABLED,
+    WIN_READ_MIN_BYTES,
+    WindowsReadPool,
+    win_read_chunk_bytes,
+    win_read_threads,
+)
 
 _GIB = 1024**3
 _MIN_CACHE_BYTES = 1024**2
@@ -1465,7 +1472,7 @@ class Matrix:
 
         path = Path(source) if source is not None else None
         offsets = None
-        if path is not None and self.bank and _LIBC_PREAD is not None:
+        if path is not None and self.bank and (_LIBC_PREAD is not None or _WIN_READ_ENABLED):
             try:
                 st = path.stat()
                 offsets = _tensor_offsets(str(path), st.st_size, st.st_mtime_ns)
@@ -2361,6 +2368,7 @@ class PinnedStaging:
         self._io_pool = None
         self._copy_workers = _staging_copy_workers()
         self._io_workers = _direct_io_workers()
+        self._win_reader = None
 
     def _get_pool(self):
         if self._pool is None:
@@ -2420,6 +2428,35 @@ class PinnedStaging:
                 return slab.untyped_storage().data_ptr() if slab is not None else None
         return None
 
+    def _submit_windows_reads(self, ranges, slab, slab_ptr, stats, fallback):
+        if not ranges:
+            return
+        try:
+            if slab is None:
+                raise RuntimeError("staging slab unavailable")
+            if self._win_reader is None:
+                self._win_reader = WindowsReadPool(win_read_threads())
+            errors = self._win_reader.read_ranges(
+                [
+                    (path, off, slab_ptr + slab_off, nb)
+                    for slab_off, path, off, nb, _ in ranges
+                ],
+                win_read_chunk_bytes(),
+            )
+        except Exception as exc:
+            errors = [(i, str(exc)) for i in range(len(ranges))]
+        if errors:
+            logging.getLogger(__name__).warning(
+                "MAGI-2 Windows parallel read failed for %d range(s), using mmap fallback: %s",
+                len(errors), errors[0][1],
+            )
+        failed = {idx for idx, _ in errors}
+        for idx, (slab_off, _path, _off, nb, t) in enumerate(ranges):
+            if idx in failed:
+                fallback.append((slab_off, t))
+                if stats is not None:
+                    stats.disk_bytes = max(0, stats.disk_bytes - nb)
+
     def stage_to(self, groups, device, stream, *, file_specs=None, fds=None, direct=False,
                  readers=None, reuse_gpu_slabs=None, stats=None):
         slot = self._next & 1
@@ -2464,6 +2501,7 @@ class PinnedStaging:
         plan = []
         futs = []
         fallback_copies = []
+        win_reads = []
         for gi, group in enumerate(groups):
             gspecs = file_specs[gi] if (file_specs is not None and file_specs[gi] is not None) else None
             gplan = []
@@ -2485,6 +2523,21 @@ class PinnedStaging:
                     reader = readers.get(spec[0]) if (spec is not None and readers is not None) else None
                     fd = fds.get(spec[0]) if (spec is not None and fds is not None) else None
                     lead = spec[1] % _DIRECT_BLOCK if spec is not None else 0
+                    if (
+                        _WIN_READ_ENABLED
+                        and spec is not None
+                        and spec[2] == nb
+                        and nb >= WIN_READ_MIN_BYTES
+                        and slab_ptr
+                    ):
+                        # Read directly into the pinned slab from a worker pool.
+                        win_reads.append((offset, spec[0], spec[1], nb, t))
+                        gplan.append(("slab", offset, nb, t.dtype, t.shape, None))
+                        offset += nb
+                        if stats is not None:
+                            stats.disk_bytes += nb
+                            stats.o_direct_fallback = True
+                        continue
                     if reader is not None and spec[2] == nb:
                         # Zero-CPU-copy O_DIRECT straight into the pinned aligned window for ALL
                         # large tensors, including odd-offset uint8 banks (sn_qtip_l12). When
@@ -2594,6 +2647,7 @@ class PinnedStaging:
                     if off not in failed_offsets:
                         failed_offsets.add(off)
                         fallback_copies.append((off, t))
+        self._submit_windows_reads(win_reads, slab, slab_ptr, stats, fallback_copies)
         for off, t in fallback_copies:
             slab[off:off + t.nbytes].copy_(t.contiguous().view(torch.uint8).reshape(-1))
         with torch.cuda.device(device), torch.cuda.stream(stream):
@@ -2698,6 +2752,9 @@ class PinnedStaging:
         if self._io_pool is not None:
             self._io_pool.shutdown(wait=True, cancel_futures=True)
             self._io_pool = None
+        if self._win_reader is not None:
+            self._win_reader.close()
+            self._win_reader = None
         self._clear_buffers()
 
 
@@ -2849,7 +2906,7 @@ class BankReader:
         if self.device.type == "cuda" and all(t.device == self.device for g in groups for t in g):
             return groups, None
         file_specs = None
-        if self._fds or self._readers:
+        if self._fds or self._readers or _WIN_READ_ENABLED:
             file_specs = (self.gate.read_file_specs(a, b), self.down.read_file_specs(a, b))
         any_file_spec = file_specs is not None and any(
             spec is not None for specs in file_specs if specs for spec in specs
