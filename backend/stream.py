@@ -897,7 +897,9 @@ def _attention(a, x, rope, ctx, options):
         k[pos] = m.apply_rope(a.k_norm(kr.reshape(-1, G, D), sizes), coord)
         v[pos] = vr.reshape(-1, G, D)
     del qr, kr, vr, raw, w, rows
-    attended = m.attention_with_sinks(q, k, v, a.sinks, ctx.valid, reuse_query=True)
+    attended = m.attention_with_sinks(
+        q, k, v, a.sinks, ctx.valid, reuse_query=True, exact_start=ctx.audio_start,
+    )
     del q, k, v
     # x is scratch owned by this branch. Reuse it for the output projection.
     if (is_identity and a.linear_proj.num_modality == 1

@@ -47,12 +47,24 @@ def widget_order(node):
     # Historical exports predate the optional keep_cache widget.
     if kind == "MAGI2ModelLoader" and "keep_cache" not in node["widgets_values_named"]:
         order.remove("keep_cache")
+    # Historical exports predate the optional ck_attention widget.
+    if kind in ("MAGI2Sampler", "MAGI2BatchSampler") and "ck_attention" not in node["widgets_values_named"]:
+        order.remove("ck_attention")
     if "seed" in order:
         order.insert(order.index("seed") + 1, "control_after_generate")
     return order
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_sol_attention_node_contract(self):
+        self.assertEqual(nodes.NODE_DISPLAY_NAME_MAPPINGS["MAGI2SolAttention"],
+                         "MAGI-2 Sol Attention")
+        fields = nodes.NODE_CLASS_MAPPINGS["MAGI2SolAttention"].INPUT_TYPES()["required"]
+        self.assertEqual(set(fields), {"tau", "extra_tokens", "min_tokens", "keep_audio_text"})
+        for sampler in ("MAGI2Sampler", "MAGI2BatchSampler"):
+            optional = nodes.NODE_CLASS_MAPPINGS[sampler].INPUT_TYPES()["optional"]
+            self.assertEqual(optional["sol_attention"][0], "MAGI2_SOL_ATTENTION")
+
     def test_comfyui_template_discovery(self):
         # ComfyUI treats every JSON directly inside examples/ as a canvas.
         names = {name for name, *_ in templates()}

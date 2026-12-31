@@ -98,6 +98,71 @@ class AttentionTests(unittest.TestCase):
         for dtype in (torch.float16, torch.bfloat16):
             self.check_attention("cuda", dtype)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_ck_int8_sink(self):
+        try:
+            import comfy_kitchen as ck
+        except ImportError:
+            self.skipTest("comfy-kitchen is not installed")
+        if not ck.int8_attention_is_available(torch.device("cuda")):
+            self.skipTest("comfy-kitchen CUDA INT8 attention is unavailable")
+        torch.manual_seed(19)
+        valid, heads, kv_heads, dim = 257, 8, 2, 128
+        q = torch.randn(valid, heads, dim, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(valid, kv_heads, dim, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(valid, kv_heads, dim, device="cuda", dtype=torch.bfloat16)
+        sinks = torch.linspace(-10, 15, heads, device="cuda")
+        expected = reference(q, k, v, sinks, valid)
+        with patch.object(attn, "_ck_int8", wraps=attn._ck_int8) as ck_call, \
+                attn.attention_backend_override("ck"):
+            out = attn.attention_with_sinks(q, k, v, sinks, valid)
+        self.assertTrue(ck_call.called)
+        torch.testing.assert_close(out, expected, rtol=0.03, atol=0.03)
+
+    def test_sol_config_validation_and_r2v_guard(self):
+        config = attn.SolAttentionConfig(tau=1.3, extra_tokens=256, min_tokens=12288,
+                                         keep_audio_text=True)
+        self.assertIs(attn.normalize_sol_config(None), None)
+        self.assertEqual(attn.normalize_sol_config(config), config)
+        guarded = attn.normalize_sol_config(config, has_references=True)
+        self.assertTrue(config.keep_audio_text)
+        self.assertFalse(guarded.keep_audio_text)
+        self.assertEqual((guarded.tau, guarded.extra_tokens, guarded.min_tokens),
+                         (1.3, 256, 12288))
+        self.assertIsNone(attn.normalize_sol_config(attn.SolAttentionConfig(tau=5.0)))
+        self.assertIsNone(attn.normalize_sol_config(attn.SolAttentionConfig(extra_tokens=32)))
+        self.assertIsNone(attn.normalize_sol_config(attn.SolAttentionConfig(min_tokens=-1)))
+        from_dict = attn.normalize_sol_config(
+            {"tau": 1.0, "extra_tokens": 64, "min_tokens": 0, "keep_audio_text": True}
+        )
+        self.assertEqual((from_dict.tau, from_dict.extra_tokens, from_dict.min_tokens),
+                         (1.0, 64, 0))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_sol_attention_gqa_and_sink(self):
+        try:
+            import comfy_kitchen as ck
+        except ImportError:
+            self.skipTest("comfy-kitchen is not installed")
+        if not ck.sol_attn_is_available(torch.device("cuda"), 128):
+            self.skipTest("comfy-kitchen Sol-Attn kernel is unavailable")
+        config = attn.SolAttentionConfig(tau=1.3, extra_tokens=0, min_tokens=0,
+                                         keep_audio_text=False)
+        # 128 rows makes both key blocks exact through the kernel's diagonal band,
+        # so the sparse kernel must agree with the exact sink reference. 65 rows
+        # additionally exercises padding a partial key block plus the sink block.
+        for valid in (65, 128):
+            with self.subTest(valid=valid):
+                torch.manual_seed(19 + valid)
+                q = torch.randn(valid, 8, 128, device="cuda", dtype=torch.bfloat16)
+                k = torch.randn(valid, 1, 128, device="cuda", dtype=torch.bfloat16)
+                v = torch.randn(valid, 1, 128, device="cuda", dtype=torch.bfloat16)
+                sinks = torch.linspace(-2, 2, 8, device="cuda", dtype=torch.float32)
+                expected = reference(q, k, v, sinks, valid)
+                with attn.sol_attention_override(config):
+                    out = attn.attention_with_sinks(q, k, v, sinks, valid)
+                torch.testing.assert_close(out, expected, rtol=0.02, atol=0.02)
+
     def test_sink_and_padding(self):
         q = torch.zeros(4, 2, 4)
         k = torch.zeros(4, 1, 4)
