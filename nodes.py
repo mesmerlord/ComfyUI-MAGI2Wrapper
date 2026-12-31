@@ -413,12 +413,55 @@ class MAGI2EncodeFrame:
         return (frame,)
 
 
+class MAGI2SolAttention:
+    CATEGORY = "MAGI-2/attention"
+    RETURN_TYPES = ("MAGI2_SOL_ATTENTION",)
+    RETURN_NAMES = ("sol_attention",)
+    FUNCTION = "settings"
+    DESCRIPTION = ("Block-sparse Sol-Attn settings for MAGI-2. Connect to MAGI-2 Sampler or "
+                   "MAGI-2 Batch Sampler to enable it for that run; leave the optional input "
+                   "disconnected to keep the existing dense attention path. Uses the Sol-Attn "
+                   "kernel bundled with current ComfyUI (comfy_kitchen), so no extra install is needed.")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "tau": ("FLOAT", {"default": 1.3, "min": 0.0, "max": 4.0, "step": 0.05,
+                "tooltip": "Sol-Attn routing threshold in sigmas. Higher is sparser: about 1.0 keeps ~16% of key blocks exact, 1.5 ~7%, 2.0 ~2.7%. Start at 1.3."}),
+            "extra_tokens": ("INT", {"default": 256, "min": 0, "max": 256, "step": 64,
+                "tooltip": "Extra top-scoring tokens each query block attends beyond its routed blocks (0-256, multiple of 64). 256 is the recommended H3-style default; 0 is fastest and least exact."}),
+            "min_tokens": ("INT", {"default": 12288, "min": 0, "max": 1 << 20, "step": 512,
+                "tooltip": "Sequences shorter than this stay on the existing dense attention path. Below roughly 12k tokens dense attention is usually faster."}),
+            "keep_audio_text": ("BOOLEAN", {"default": True,
+                "tooltip": "Keep the generated audio and text suffix exact (recommended; H3-style guard). Automatically skipped for runs with R2V reference tokens because MAGI-2 shares their modality layout."}),
+        }}
+
+    def settings(self, tau, extra_tokens, min_tokens, keep_audio_text=True):
+        from .backend.attention import SolAttentionConfig
+
+        tau = float(tau)
+        if not 0.0 <= tau <= 4.0:
+            raise ValueError("Sol-Attn tau must be between 0 and 4.")
+        extra_tokens = int(extra_tokens)
+        if extra_tokens < 0 or extra_tokens > 256 or extra_tokens % 64:
+            raise ValueError("Sol-Attn extra_tokens must be 0, 64, 128, 192 or 256.")
+        min_tokens = int(min_tokens)
+        if min_tokens < 0:
+            raise ValueError("Sol-Attn min_tokens must be non-negative.")
+        return (SolAttentionConfig(
+            tau=tau,
+            extra_tokens=extra_tokens,
+            min_tokens=min_tokens,
+            keep_audio_text=bool(keep_audio_text),
+        ),)
+
+
 class MAGI2Sampler:
     CATEGORY = "MAGI-2"
     RETURN_TYPES = ("MAGI2_SAMPLES",)
     RETURN_NAMES = ("samples",)
     FUNCTION = "run"
-    DESCRIPTION = "Generate video and stereo audio latents together. Attention automatically selects SageAttention 3/2 when installed, else PyTorch cuDNN/Flash/Tiled (override with MAGI2_ATTN_BACKEND). Optional first frame and R2V references condition the clip."
+    DESCRIPTION = "Generate video and stereo audio latents together. Attention automatically selects SageAttention 3/2 when installed, else PyTorch cuDNN/Flash/Tiled (override with MAGI2_ATTN_BACKEND). Enable ck_attention to force Comfy Kitchen INT8 dense attention (CK), or connect MAGI-2 Sol Attention for block-sparse attention. Disconnected Sol keeps the existing dense path. Optional first frame and R2V references condition the clip."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -438,6 +481,11 @@ class MAGI2Sampler:
             "ref_latents": ("MAGI2_REF_LATENTS", {
                 "tooltip": "Optional encoded R2V references from MAGI-2 Encode References.",
             }),
+            "sol_attention": ("MAGI2_SOL_ATTENTION", {
+                "tooltip": "Optional MAGI-2 Sol Attention settings. Connect to enable block-sparse Sol attention for this run; disconnected keeps it off.",
+            }),
+            "ck_attention": ("BOOLEAN", {"default": False,
+                "tooltip": "Use Comfy Kitchen INT8 dense attention (CK) for this run, with MAGI-2's learned sink preserved exactly. Requires comfy-kitchen CUDA INT8 kernels; falls back if unavailable. Off keeps the existing auto/Sage/PyTorch selection."}),
         }}
 
     @classmethod
@@ -446,11 +494,13 @@ class MAGI2Sampler:
             return "Choose 12.5 or 25 fps."
         return _check_dimensions(width, height)
 
-    def run(self, model, text, width, height, seconds, fps, steps, seed, first_frame=None, ref_latents=None):
+    def run(self, model, text, width, height, seconds, fps, steps, seed, first_frame=None, ref_latents=None,
+            sol_attention=None, ck_attention=False):
         from comfy.utils import ProgressBar
         from .backend.references import reference_token_count, validate_reference_latents
         from .backend.sampler import lengths, sample
         from .backend.memory import activation_reserve, plan_clip
+        from .backend.attention import attention_backend_override, normalize_sol_config, sol_attention_override
 
         root, swap, files = model[:3]
         session = model[3] if len(model) > 3 else None
@@ -468,11 +518,13 @@ class MAGI2Sampler:
         device, interrupt = _prepare(activation_reserve(tokens))
         swap = plan_clip(swap, tokens, device, session)
         bar = ProgressBar(40 * steps)
-        video, audio = sample(
-            root, swap, text, width, height, seconds, fps, steps, seed, device,
-            first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt,
-            files=files, session=session, references=ref_latents,
-        )
+        sol_attention = normalize_sol_config(sol_attention, has_references=ref_tokens > 0)
+        with attention_backend_override("ck" if ck_attention else None), sol_attention_override(sol_attention):
+            video, audio = sample(
+                root, swap, text, width, height, seconds, fps, steps, seed, device,
+                first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt,
+                files=files, session=session, references=ref_latents,
+            )
         return ((video, audio, float(fps), root / "audio_latent_stats.safetensors"),)
 
 
@@ -526,7 +578,7 @@ class MAGI2BatchSampler:
     RETURN_NAMES = ("samples",)
     OUTPUT_IS_LIST = (True,)
     FUNCTION = "run"
-    DESCRIPTION = "Generate multiple seed variations in one pass sharing a single MoE weight stream (2-3x faster multi-seed rendering on consumer GPUs). Attention auto-selects SageAttention 3/2 or PyTorch cuDNN/Flash/Tiled."
+    DESCRIPTION = "Generate multiple seed variations in one pass sharing a single MoE weight stream (2-3x faster multi-seed rendering on consumer GPUs). Attention auto-selects SageAttention 3/2 or PyTorch cuDNN/Flash/Tiled; enable ck_attention to force Comfy Kitchen INT8 dense attention (CK), or connect MAGI-2 Sol Attention for block-sparse attention. Disconnected Sol keeps the existing dense path."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -548,6 +600,11 @@ class MAGI2BatchSampler:
             "ref_latents": ("MAGI2_REF_LATENTS", {
                 "tooltip": "Optional encoded R2V references from MAGI-2 Encode References.",
             }),
+            "sol_attention": ("MAGI2_SOL_ATTENTION", {
+                "tooltip": "Optional MAGI-2 Sol Attention settings. Connect to enable block-sparse Sol attention for every seed; disconnected keeps it off.",
+            }),
+            "ck_attention": ("BOOLEAN", {"default": False,
+                "tooltip": "Use Comfy Kitchen INT8 dense attention (CK) for every seed, with MAGI-2's learned sink preserved exactly. Requires comfy-kitchen CUDA INT8 kernels; falls back if unavailable. Off keeps the existing auto/Sage/PyTorch selection."}),
         }}
 
     @classmethod
@@ -557,11 +614,12 @@ class MAGI2BatchSampler:
         return _check_dimensions(width, height)
 
     def run(self, model, text, width, height, seconds, fps, steps, seed, batch_size,
-            first_frame=None, ref_latents=None):
+            first_frame=None, ref_latents=None, sol_attention=None, ck_attention=False):
         from comfy.utils import ProgressBar
         from .backend.references import reference_token_count, validate_reference_latents
         from .backend.sampler import lengths, sample_batch
         from .backend.memory import activation_reserve, plan_clip
+        from .backend.attention import attention_backend_override, normalize_sol_config, sol_attention_override
 
         root, swap, files = model[:3]
         session = model[3] if len(model) > 3 else None
@@ -580,11 +638,13 @@ class MAGI2BatchSampler:
         swap = plan_clip(swap, tokens, device, session, batch_size=batch_size)
         bar = ProgressBar(40 * steps)
         seeds = [seed + i for i in range(batch_size)]
-        results = sample_batch(
-            root, swap, text, width, height, seconds, fps, steps, seeds, device,
-            first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt,
-            files=files, session=session, references=ref_latents,
-        )
+        sol_attention = normalize_sol_config(sol_attention, has_references=ref_tokens > 0)
+        with attention_backend_override("ck" if ck_attention else None), sol_attention_override(sol_attention):
+            results = sample_batch(
+                root, swap, text, width, height, seconds, fps, steps, seeds, device,
+                first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt,
+                files=files, session=session, references=ref_latents,
+            )
         stats_path = root / "audio_latent_stats.safetensors"
         return ([(video, audio, float(fps), stats_path) for video, audio in results],)
 
@@ -598,6 +658,7 @@ _REGISTRY = [
     (MAGI2ReferenceVideo, "MAGI-2 Reference Video"),
     (MAGI2ReferenceAudio, "MAGI-2 Reference Audio"),
     (MAGI2EncodeReferences, "MAGI-2 Encode References"),
+    (MAGI2SolAttention, "MAGI-2 Sol Attention"),
     (MAGI2Sampler, "MAGI-2 Sampler"),
     (MAGI2BatchSampler, "MAGI-2 Batch Sampler (Multi-Seed)"),
     (MAGI2Decode, "MAGI-2 Decode Video and Audio"),

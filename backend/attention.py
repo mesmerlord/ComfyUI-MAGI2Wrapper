@@ -6,24 +6,93 @@ optional SageAttention 3 Blackwell FP4 (``sageattn3``) and SageAttention 2 FP8/F
 correction and bounded KV-group chunking (safe at 720p 15s / 361k tokens on 32 GB
 VRAM without materializing full 64-head KV copies).
 
+Optional Comfy Kitchen INT8 attention (``ck``) is available as an explicit
+backend (``MAGI2_ATTN_BACKEND=ck`` or the sampler's ``ck_attention`` toggle).
+It is dense INT8 attention with a zero-value sink key carrying each head's
+learned sink logit as an additive mask bias, so MAGI-2's sink stays exact
+without requiring the INT8 kernel to return LSE.
+
 Select the backend via ``MAGI2_ATTN_BACKEND``:
   - ``auto`` (default): SageAttention 3 FP4 on sm_120+ (if installed) ->
     SageAttention 2 FP8/FP16 (if installed) -> PyTorch cuDNN -> Flash ->
     Efficient -> Tiled. (In ``auto`` mode, SageAttention activates for
     sequences ``valid >= 256``.)
+  - ``ck``: Comfy Kitchen INT8 dense attention (requires comfy-kitchen CUDA
+    INT8 kernels; falls back to the PyTorch path when unavailable).
   - ``sage_fp4``: Prefer SageAttention 3 Blackwell FP4, falling back cleanly.
   - ``sage_fp8``: Prefer SageAttention 2 FP8/FP16, falling back cleanly.
   - ``cudnn`` / ``flash`` / ``efficient`` / ``tiled``: Pin PyTorch backend.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
+import math
 import os
 
 import torch
 import torch.nn.functional as F
 
 log = logging.getLogger(__name__)
+
+
+class SolAttentionConfig:
+    """Optional MAGI-2 block-sparse Sol-Attn settings, supplied by a node."""
+
+    __slots__ = ("tau", "extra_tokens", "min_tokens", "keep_audio_text")
+
+    def __init__(self, tau=1.3, extra_tokens=256, min_tokens=12288, keep_audio_text=True):
+        self.tau = float(tau)
+        self.extra_tokens = int(extra_tokens)
+        self.min_tokens = int(min_tokens)
+        self.keep_audio_text = bool(keep_audio_text)
+
+    def __eq__(self, other):
+        if not isinstance(other, SolAttentionConfig):
+            return NotImplemented
+        return tuple(getattr(self, name) for name in self.__slots__) == tuple(
+            getattr(other, name) for name in self.__slots__
+        )
+
+    def __repr__(self):
+        return (f"SolAttentionConfig(tau={self.tau!r}, extra_tokens={self.extra_tokens!r}, "
+                f"min_tokens={self.min_tokens!r}, keep_audio_text={self.keep_audio_text!r})")
+
+
+def normalize_sol_config(config, *, has_references=False):
+    """Return a validated Sol config, or None when Sol should stay disabled.
+
+    MAGI-2's R2V references live in the same suffix as the generated audio and
+    text. Keep the exact audio/text guard off when R2V reference tokens are
+    present so large references do not erode Sol-Attn's sparsity.
+    """
+    if config is None:
+        return None
+    if isinstance(config, dict):
+        try:
+            config = SolAttentionConfig(
+                float(config.get("tau", 1.3)),
+                int(config.get("extra_tokens", 256)),
+                int(config.get("min_tokens", 12288)),
+                bool(config.get("keep_audio_text", True)),
+            )
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(config, SolAttentionConfig):
+        return None
+    if not math.isfinite(config.tau) or not 0.0 <= config.tau <= 4.0:
+        return None
+    if (not isinstance(config.extra_tokens, int) or isinstance(config.extra_tokens, bool)
+            or not 0 <= config.extra_tokens <= 256 or config.extra_tokens % 64):
+        return None
+    if (not isinstance(config.min_tokens, int) or isinstance(config.min_tokens, bool)
+            or config.min_tokens < 0):
+        return None
+    if has_references and config.keep_audio_text:
+        config = SolAttentionConfig(config.tau, config.extra_tokens, config.min_tokens, False)
+    return config
+
 
 try:
     import triton
@@ -49,6 +118,18 @@ _sage_lib = None
 _sage_lib_checked = False
 _sage3_lib = None
 _sage3_lib_checked = False
+_ck_lib = None
+_ck_lib_checked = False
+_sol_lib = None
+_sol_lib_checked = False
+_ck_warned = False
+_ck_announced = False
+_sol_warned = False
+_sol_announced = False
+_ATTN_OVERRIDE = ContextVar("magi2_attention_override", default=None)
+_SOL_OVERRIDE = ContextVar("magi2_sol_attention_override", default=None)
+_SOL_HEAD_DIM = 128
+_SOL_PAD_BIAS = -1.0e4
 
 
 def _get_sage3_lib():
@@ -73,6 +154,70 @@ def _get_sage_lib():
         except Exception:
             _sage_lib = None
     return _sage_lib
+
+
+def _get_ck_lib():
+    global _ck_lib, _ck_lib_checked
+    if not _ck_lib_checked:
+        _ck_lib_checked = True
+        try:
+            import comfy_kitchen as ck
+            if hasattr(ck, "int8_attention") and hasattr(ck, "int8_attention_is_available"):
+                _ck_lib = ck
+        except Exception:
+            _ck_lib = None
+    return _ck_lib
+
+
+def _get_sol_lib():
+    """Return the bundled comfy_kitchen module when Sol-Attn is available."""
+    global _sol_lib, _sol_lib_checked
+    if not _sol_lib_checked:
+        _sol_lib_checked = True
+        try:
+            import comfy_kitchen as ck
+            if hasattr(ck, "sol_attn") and hasattr(ck, "sol_attn_is_available"):
+                _sol_lib = ck
+        except Exception:
+            _sol_lib = None
+    return _sol_lib
+
+
+def _warn_ck_once(message):
+    global _ck_warned
+    if not _ck_warned:
+        _ck_warned = True
+        log.warning("MAGI-2 CK attention: %s", message)
+
+
+def _warn_sol_once(message):
+    global _sol_warned
+    if not _sol_warned:
+        _sol_warned = True
+        log.warning("MAGI-2 Sol attention: %s", message)
+
+
+@contextmanager
+def attention_backend_override(mode):
+    """Temporarily force an attention backend for one sampler run."""
+    token = _ATTN_OVERRIDE.set(mode)
+    try:
+        yield
+    finally:
+        _ATTN_OVERRIDE.reset(token)
+
+
+@contextmanager
+def sol_attention_override(config):
+    """Enable Sol-Attn for one sampler run; ``None`` leaves it disabled."""
+    global _sol_warned, _sol_announced
+    _sol_warned = False
+    _sol_announced = False
+    token = _SOL_OVERRIDE.set(normalize_sol_config(config))
+    try:
+        yield
+    finally:
+        _SOL_OVERRIDE.reset(token)
 
 
 if triton is not None:
@@ -399,6 +544,140 @@ def _sage_fp8(q, k, v, sinks, dst):
     return True
 
 
+def _sol_sparse(q, k, v, sinks, dst, config, *, exact_start=None):
+    """Block-sparse Sol-Attn with MAGI-2 GQA and its learned per-head sink preserved.
+
+    comfy_kitchen's fused kernel requires Q/K/V to have the same head count and
+    does not return an LSE. We therefore run one call per KV group with its
+    ``per_kv`` query heads treated as the batch dimension, and append a
+    zero-value sink block. A per-query-head ``key_bias`` supplies the learned
+    sink logit, while any padding rows in that block receive a large finite
+    negative bias (``-inf`` makes the kernel return zeros).
+    """
+    global _sol_announced
+    lib = _get_sol_lib()
+    if lib is None or not q.is_cuda or q.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    rows, heads, dim = q.shape
+    groups = k.shape[1]
+    if (dim != _SOL_HEAD_DIM or not groups or heads % groups
+            or k.shape != v.shape or k.shape[0] != rows or k.shape[2] != dim):
+        return False
+    try:
+        available = lib.sol_attn_is_available(q.device, dim)
+    except Exception:
+        available = False
+    if not available:
+        _warn_sol_once(f"no compiled kernel for head_dim {dim} on this GPU; using the dense path")
+        return False
+
+    per_kv = heads // groups
+    # Pad the last partial 64-token key block, then add one dedicated 64-row
+    # block whose final key is the zero-value sink key. Other rows in the sink
+    # block are suppressed with a finite large-negative bias.
+    pad = (-rows) % 64
+    sink_start = rows + pad
+    key_len = sink_start + 64
+    sink_block = sink_start // 64
+    sink_blocks = [sink_block - (1 if pad else 0), sink_block + 1]
+    sink_q = [0, 0]
+    if config.keep_audio_text and exact_start is not None and 0 < exact_start < rows:
+        # Keep the audio/text suffix exact for every query and let query rows
+        # on those same blocks attend densely, matching H3's default guard.
+        guard = int(exact_start) // 64
+        sink_blocks[0] = min(sink_blocks[0], guard)
+        sink_q = [guard, (rows + 63) // 64]
+
+    for group in range(groups):
+        h0, h1 = group * per_kv, (group + 1) * per_kv
+        qg = q[:, h0:h1, :].permute(1, 0, 2).unsqueeze(2)  # [per_kv, rows, 1, dim]
+        try:
+            ke = q.new_zeros((key_len, dim))
+            ve = q.new_zeros((key_len, dim))
+            ke[:rows].copy_(k[:, group, :])
+            ve[:rows].copy_(v[:, group, :])
+            bias = torch.zeros((per_kv, key_len), dtype=torch.float32, device=q.device)
+            if sink_start > rows:
+                bias[:, rows:sink_start] = _SOL_PAD_BIAS
+            bias[:, sink_start:key_len - 1] = _SOL_PAD_BIAS
+            bias[:, key_len - 1] = sinks[h0:h1].float()
+            out = lib.sol_attn(
+                qg,
+                ke.unsqueeze(0).expand(per_kv, key_len, dim).unsqueeze(2),
+                ve.unsqueeze(0).expand(per_kv, key_len, dim).unsqueeze(2),
+                tau=float(config.tau),
+                sink_blocks=list(sink_blocks),
+                sink_q=list(sink_q),
+                key_bias=bias,
+                token_aug=int(config.extra_tokens),
+                tail=True,
+            )
+        except torch.OutOfMemoryError:
+            raise
+        except Exception as exc:
+            _warn_sol_once(f"kernel call failed ({exc}); using the dense path")
+            return False
+        dst[:, h0:h1].copy_(out[:, :, 0, :].permute(1, 0, 2))
+        del ke, ve, bias, out
+
+    if not _sol_announced:
+        _sol_announced = True
+        log.info(
+            "MAGI-2 Sol attention active (tau=%.2f, extra_tokens=%d, min_tokens=%d, audio_text_guard=%s)",
+            config.tau, config.extra_tokens, config.min_tokens, config.keep_audio_text,
+        )
+    return True
+
+
+def _ck_int8(q, k, v, sinks, dst):
+    """Comfy Kitchen INT8 dense attention with MAGI-2's learned sink made exact.
+
+    The kernel has no LSE return, so a zero-value sink key is appended to K/V
+    and each head's sink logit is supplied as its additive attention bias.
+    Softmax then includes exp(sink) in the denominator while the sink key
+    contributes zero to the output, matching MAGI-2's zero-value sink exactly.
+    """
+    global _ck_announced
+    ck = _get_ck_lib()
+    if ck is None or not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    rows, heads, dim = q.shape
+    groups = k.shape[1]
+    if (dim not in (64, 128, 256) or k.shape != v.shape or k.shape[0] != rows
+            or k.shape[2] != dim or not groups or heads % groups):
+        return False
+    try:
+        available = ck.int8_attention_is_available(q.device)
+    except Exception:
+        available = False
+    if not available:
+        _warn_ck_once("Comfy Kitchen INT8 attention is unavailable; using the PyTorch attention path")
+        return False
+
+    # CK takes [batch, heads, sequence, head_dim]. Keep q as a view; the
+    # appended sink row makes K/V contiguous copies while adding one token.
+    qh = q.transpose(0, 1).unsqueeze(0)
+    kb = k.transpose(0, 1).unsqueeze(0)
+    vb = v.transpose(0, 1).unsqueeze(0)
+    zero = torch.zeros((1, groups, 1, dim), dtype=q.dtype, device=q.device)
+    kz = torch.cat((kb, zero), dim=2)
+    vz = torch.cat((vb, zero), dim=2)
+    mask = torch.zeros((1, heads, 1, rows + 1), dtype=torch.float32, device=q.device)
+    mask[0, :, 0, -1] = sinks.float()
+    try:
+        values = ck.int8_attention(qh, kz, vz, scale=dim ** -0.5, attn_mask=mask)
+        dst.copy_(values[0].transpose(0, 1))
+    except torch.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        _warn_ck_once(f"Comfy Kitchen INT8 attention failed ({exc}); using the PyTorch attention path")
+        return False
+    if not _ck_announced:
+        _ck_announced = True
+        log.info("MAGI-2 attention: Comfy Kitchen INT8 dense (CK) active")
+    return True
+
+
 def _fused(q, k, v, sinks, dst, op, *, grouped, efficient=False, cudnn=False):
     """Use the log normalizer returned by PyTorch to add the sink exactly."""
     rows, heads, dim = q.shape
@@ -481,10 +760,14 @@ def _tiled(q, k, v, sinks, dst):
 
 
 def _attn_backend_mode():
-    raw = os.environ.get("MAGI2_ATTN_BACKEND", "auto").strip().lower()
+    override = _ATTN_OVERRIDE.get()
+    raw = (override if override is not None else os.environ.get("MAGI2_ATTN_BACKEND", "auto")).strip().lower()
     aliases = {
         "": "auto",
         "auto": "auto",
+        "ck": "ck",
+        "ck_int8": "ck",
+        "comfy_kitchen": "ck",
         "sage_fp4": "sage_fp4",
         "sage3": "sage_fp4",
         "sage_cuda_fp4": "sage_fp4",
@@ -501,18 +784,20 @@ def _attn_backend_mode():
     if raw not in aliases:
         raise ValueError(
             f"Unknown MAGI2_ATTN_BACKEND={raw!r}; expected one of "
-            "'auto', 'sage_fp4', 'sage_fp8', 'cudnn', 'flash', 'efficient', 'tiled'"
+            "'auto', 'ck', 'sage_fp4', 'sage_fp8', 'cudnn', 'flash', 'efficient', 'tiled'"
         )
     return aliases[raw]
 
 
 @torch.no_grad()
-def attention_with_sinks(q, k, v, sinks, valid, *, reuse_query=False):
+def attention_with_sinks(q, k, v, sinks, valid, *, reuse_query=False, exact_start=None):
     """Attend over the valid prefix, optionally consuming a private query buffer.
 
     Each output row needs only its own query and the shared keys and values.
     The streaming path owns a contiguous Q allocation and can overwrite it
     once per tile. Preserve non-contiguous views and shared QKV storage.
+    ``exact_start`` optionally marks the beginning of MAGI-2's audio/text
+    suffix so Sol-Attn can keep that suffix exact when configured to do so.
     """
     rows, heads, dim = q.shape
     if (not heads or not dim or k.shape != v.shape or k.ndim != 3 or k.shape[0] != rows or k.shape[2] != dim
@@ -530,6 +815,12 @@ def attention_with_sinks(q, k, v, sinks, valid, *, reuse_query=False):
         return out
     q, k, v, sinks = q[:valid], k[:valid], v[:valid], sinks.float()
 
+    sol = normalize_sol_config(_SOL_OVERRIDE.get())
+    if (sol is not None and valid >= sol.min_tokens
+            and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16)):
+        if _sol_sparse(q, k, v, sinks, out[:valid], sol, exact_start=exact_start):
+            return out
+
     mode = _attn_backend_mode()
     if mode == "tiled":
         with torch.autocast(device_type=q.device.type, enabled=False):
@@ -537,7 +828,10 @@ def attention_with_sinks(q, k, v, sinks, valid, *, reuse_query=False):
         return out
 
     if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and dim in (64, 128):
-        if mode == "sage_fp4":
+        if mode == "ck":
+            if _ck_int8(q, k, v, sinks, out[:valid]):
+                return out
+        elif mode == "sage_fp4":
             if _sage_fp4(q, k, v, sinks, out[:valid]):
                 return out
             if _sage_fp8(q, k, v, sinks, out[:valid]):

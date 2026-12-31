@@ -51,6 +51,10 @@ class ForwardContext:
         self.inv_perm = torch.argsort(self.perm)
         self.sizes = torch.bincount(modality, minlength=NUM_MODALITY).tolist()
         self.valid = valid
+        # Rows are routed to attention in the original request order, where
+        # generated video comes first and audio, text and references follow.
+        non_video = (modality != VIDEO).nonzero()
+        self.audio_start = int(non_video[0].item()) if non_video.numel() else int(valid)
 
 
 def rms_norm(
@@ -153,7 +157,9 @@ class Attention(nn.Module):
 
         q, k, v = parallel.seq_to_head(q), parallel.seq_to_head(k), parallel.seq_to_head(v)
         sinks = self.sinks.chunk(parallel.world_size(), dim=-1)[parallel.rank()]
-        out = parallel.head_to_seq(attention_with_sinks(q, k, v, sinks, ctx.valid))
+        out = parallel.head_to_seq(attention_with_sinks(
+            q, k, v, sinks, ctx.valid, exact_start=ctx.audio_start,
+        ))
 
         gate = torch.sigmoid(g).view(rows, H)
         out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
